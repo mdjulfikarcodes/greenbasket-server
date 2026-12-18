@@ -2,13 +2,17 @@ import { app } from "./app.js";
 import { closeDatabaseConnection, connectToDatabase } from "./config/db.js";
 import { env } from "./config/env.js";
 import { isGoogleAuthEnabled } from "./lib/auth.js";
+import { initializeDatabaseCollections } from "./models/index.js";
 
 async function startServer(): Promise<void> {
   try {
     const db = await connectToDatabase();
-    console.log(`[server] MongoDB connected (database: ${db.databaseName}).`);
+    await initializeDatabaseCollections(db);
+    console.log(
+      `[server] MongoDB connected (database: ${db.databaseName}); domain collections and indexes ready.`,
+    );
   } catch (error) {
-    console.error("[server] Failed to connect to MongoDB. Server will not start.");
+    console.error("[server] Failed to initialize MongoDB. Server will not start.");
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
   }

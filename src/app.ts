@@ -7,6 +7,7 @@ import express, {
 
 import { env } from "./config/env.js";
 import { auth } from "./lib/auth.js";
+import { categoryRouter } from "./routes/category.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 
 export const app = express();
@@ -34,6 +35,7 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 app.use(express.json());
 
 app.use("/api", healthRouter);
+app.use("/api", categoryRouter);
 
 const notFoundHandler: RequestHandler = (request, response) => {
   response.status(404).json({
