@@ -35,6 +35,37 @@ export const requireAuth: RequestHandler = async (request, response, next) => {
 
 /**
  * Allows only authenticated users whose server-side Better Auth session user
+ * has one of the specified roles. Must run after `requireAuth`.
+ */
+export function requireRoles(...allowedRoles: readonly string[]): RequestHandler {
+  return (_request, response, next) => {
+    const user = response.locals.user as SessionUserWithRole | undefined;
+
+    if (!user) {
+      response.status(401).json({
+        status: "error",
+        message: "Authentication is required.",
+      });
+      return;
+    }
+
+    if (
+      typeof user.role !== "string" ||
+      !allowedRoles.includes(user.role)
+    ) {
+      response.status(403).json({
+        status: "error",
+        message: "Insufficient permissions for this operation.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+/**
+ * Allows only authenticated users whose server-side Better Auth session user
  * has the ADMIN role. Must run after `requireAuth`.
  */
 export const requireAdmin: RequestHandler = (_request, response, next) => {

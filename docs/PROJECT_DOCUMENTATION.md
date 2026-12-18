@@ -31,11 +31,12 @@ greenbasket-server/
 │   │   ├── collections.ts        # Domain collection names
 │   │   └── domain.ts             # Payment/order constants and types
 │   ├── controllers/
-│   │   └── category.controller.ts # Category API handlers
+│   │   ├── category.controller.ts  # Category API handlers
+│   │   └── product.controller.ts   # Product API handlers
 │   ├── lib/
 │   │   └── auth.ts               # Better Auth server configuration
 │   ├── middlewares/
-│   │   └── auth.middleware.ts    # Session + ADMIN role guards
+│   │   └── auth.middleware.ts    # Session + role guards
 │   ├── models/
 │   │   ├── collection.utils.ts   # Idempotent collection/index helpers
 │   │   ├── store.model.ts        # stores collection access + indexes
@@ -56,11 +57,13 @@ greenbasket-server/
 │   │   └── index.ts
 │   ├── routes/
 │   │   ├── category.routes.ts    # Category API routes
+│   │   ├── product.routes.ts     # Product API routes
 │   │   └── health.routes.ts      # GET /api/health
 │   ├── utils/
 │   │   └── http-error.ts         # HTTP error + safe MongoDB error mapping
 │   ├── validations/
-│   │   └── category.validation.ts # Category request validation
+│   │   ├── category.validation.ts # Category request validation
+│   │   └── product.validation.ts  # Product body/query validation
 │   ├── app.ts                    # Express app, CORS, Better Auth mount, routes
 │   └── server.ts                 # Startup, MongoDB connection, shutdown handling
 ├── .env                          # Local secrets (gitignored)
@@ -210,6 +213,7 @@ Implemented in `src/lib/auth.ts` with `betterAuth()` and `mongodbAdapter()`.
 - A `databaseHooks.user.update.before` hook rejects attempts to change `role` through `update-user` after registration.
 - This role list intentionally does not include `ADMIN`; users cannot register as an administrator.
 - Category management endpoints additionally authorize sessions whose stored `user.role` is `ADMIN`. Public registration remains unchanged and no public admin registration endpoint exists; admin accounts are provisioned outside public sign-up (for example, by an operator setting `role: "ADMIN"` on an existing Better Auth `user` document).
+- Product management endpoints authorize `ADMIN` and `STORE_MANAGER` sessions through the shared `requireAuth` + `requireRoles(...)` middleware in `src/middlewares/auth.middleware.ts`. `NORMAL_USER` receives `403`.
 
 ### CORS and Cookies
 
@@ -376,3 +380,144 @@ Error responses use the shared error envelope `{ "status": "error", "message": "
 
 - Category API tests cover public reads, admin create/update/delete, duplicate names, invalid ObjectIds, unauthenticated and non-admin requests, role spoofing attempts, and deletion of a category referenced by a product.
 - No seed data or Product APIs were added in this step; the product reference used for verification was a temporary test document removed after testing.
+
+---
+
+## 8. Product Management API
+
+Product endpoints are implemented in `src/routes/product.routes.ts` and `src/controllers/product.controller.ts`, mounted under `/api` in `src/app.ts`. Request body and query validation lives in `src/validations/product.validation.ts`. They reuse the existing `Product`, `Category`, and `Store` types plus the `getProductsCollection()`, `getCategoriesCollection()`, and `getStoresCollection()` getters. No duplicate models, collections, fields, or indexes were added.
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/products` | Public | `200` paginated, searchable/filterable product list |
+| `GET /api/products/:id` | Public | `200` single product with `category` and `store` information |
+| `POST /api/products` | `ADMIN` or `STORE_MANAGER` session | `201` created product |
+| `PATCH /api/products/:id` | `ADMIN` or `STORE_MANAGER` session | `200` updated product |
+| `DELETE /api/products/:id` | `ADMIN` or `STORE_MANAGER` session | `200` deletion confirmation |
+
+Protected routes run `requireAuth` followed by `requireRoles("ADMIN", "STORE_MANAGER")`:
+
+- `requireAuth` resolves the Better Auth session from request cookies server-side and returns `401` when no valid session exists.
+- `requireRoles` checks the server-side session user's `role`. Any role other than `ADMIN` or `STORE_MANAGER` (including `NORMAL_USER`) receives `403` with `"Insufficient permissions for this operation."`.
+- Role values and ownership identifiers supplied in request bodies, headers, or query strings are never trusted for authorization.
+
+### Role-Based Rules
+
+#### `ADMIN`
+
+- Can list, retrieve, create, update, and delete products across all stores.
+- `POST /api/products` requires `storeId`. The supplied `storeId` must reference an existing store (`404` otherwise), and `storeManagerId` is derived from that store's `storeManagerId`. A client-supplied `storeManagerId` is rejected as an unexpected field (`400`).
+- `PATCH /api/products/:id` validates `categoryId` and `storeId` when supplied. If `storeId` changes, the new store must exist and `storeManagerId` is re-derived from it. Client-supplied `storeManagerId` is rejected (`400`).
+
+#### `STORE_MANAGER`
+
+- The assigned store is resolved on the server from the authenticated session user's ID (`session.user.id`) by querying `stores` for `{ storeManagerId: <authenticated user ObjectId> }`. Ownership is never taken from the request.
+- If no store is assigned to the manager account, product creation, update, and delete return `403` with `"No store is assigned to this store manager account."`.
+- `POST /api/products`: `storeId` and `storeManagerId` are derived from the assigned store. `storeId` may be omitted; if supplied it must equal the assigned store's `_id` or the request returns `403`. A client-supplied `storeManagerId` is rejected with `400`.
+- `PATCH /api/products/:id` and `DELETE /api/products/:id`: only products whose `storeId` equals the manager's assigned store are allowed. Attempting to modify or delete another store's product returns `403`. Supplying a different `storeId` in a `PATCH` returns `403`, and ownership fields such as `storeManagerId` cannot be changed.
+- Managers cannot use URL parameters, body fields, or query parameters to access another manager's protected product operations.
+
+### Request Fields (`POST` and `PATCH`)
+
+| Field | Type | `POST` | `PATCH` | Validation |
+| --- | --- | --- | --- | --- |
+| `productName` | string | Required | Optional | Trimmed; non-empty; maximum 150 characters |
+| `description` | string | Required | Optional | Trimmed; non-empty; maximum 5000 characters |
+| `imageUrl` | string | Required | Optional | Trimmed; non-empty; maximum 2048 characters; must be a valid `http://` or `https://` URL |
+| `categoryId` | ObjectId string | Required | Optional | 24-character hexadecimal MongoDB ObjectId; must reference an existing category (`404` otherwise) |
+| `storeId` | ObjectId string | Required for `ADMIN`; optional for `STORE_MANAGER` | Optional | 24-character hexadecimal MongoDB ObjectId; must reference an existing store (`404` for `ADMIN`); for `STORE_MANAGER` it must match the assigned store |
+| `regularPrice` | number | Required | Optional | Finite number greater than `0` |
+| `discountedPrice` | number | Optional | Optional | Finite number greater than `0` and strictly lower than `regularPrice` |
+| `unit` | string | Required | Optional | Trimmed; non-empty; maximum 50 characters |
+| `stockQuantity` | number | Required | Optional | Non-negative integer (`0` allowed) |
+| `createdAt`, `updatedAt` | Date | Server-managed | Server-managed | Set by the server; `updatedAt` changes on every update and `createdAt` is preserved |
+
+- `PATCH` requires at least one allowed field; an empty body returns `400`.
+- Unexpected body fields (for example `storeManagerId`, `_id`, `createdAt`, `updatedAt`, or any unknown key) are rejected with `400` and are never persisted.
+- On `PATCH`, the final `discountedPrice` (supplied or existing) must remain strictly lower than the final `regularPrice` (supplied or existing).
+- Product response paths use the existing product fields; `categoryId`, `storeId`, and `storeManagerId` are stored as MongoDB `ObjectId`s.
+
+### Query Parameters for `GET /api/products`
+
+| Parameter | Type | Default | Validation and Behavior |
+| --- | --- | --- | --- |
+| `search` | string | none | Trimmed; non-empty when provided; maximum 200 characters. Searches product names and descriptions using MongoDB `$text` with the existing `products_search_text_idx` index (`productName` weight `10`, `description` weight `1`). |
+| `categoryId` | ObjectId string | none | Valid 24-character hexadecimal ObjectId (`400` otherwise). Filters products by category. |
+| `storeId` | ObjectId string | none | Valid 24-character hexadecimal ObjectId (`400` otherwise). Filters products by store. Inactive stores never return public products. |
+| `minPrice` | number | none | Non-negative number; filters by effective price (`discountedPrice` when present, otherwise `regularPrice`) using MongoDB `$expr`. |
+| `maxPrice` | number | none | Non-negative number; filters by effective price. If both price bounds are given, `minPrice` must not exceed `maxPrice` (`400` otherwise). |
+| `availability` | string | none | Accepts `in_stock` or `available` (`stockQuantity > 0`) and `out_of_stock` or `unavailable` (`stockQuantity === 0`). Any other value returns `400`. |
+| `page` | integer | `1` | Positive integer; invalid values return `400`. |
+| `limit` | integer | `10` | Positive integer between `1` and `100`; invalid values return `400`. |
+
+- All supported filters combine with AND.
+- Unknown query parameters, repeated multi-value parameters, empty search values, malformed numbers, and invalid availability values return `400`.
+- Filtering uses MongoDB queries (`countDocuments`, `find`, `$text`, `$expr`, and existing indexes) rather than loading all products into memory.
+- Public listings and details exclude products whose store is missing or has `isActive: false`. A public detail request for an inactive-store product returns `404` to avoid exposing it.
+- Listing order is consistent: newest first by `createdAt` descending, then `_id` ascending as a tie-breaker.
+- List items include the product fields plus populated `category` and `store` documents; the single-product detail endpoint returns the same populated shape.
+
+### Pagination Response Structure
+
+`GET /api/products` returns:
+
+```json
+{
+  "status": "success",
+  "pagination": {
+    "total": 25,
+    "page": 1,
+    "limit": 10,
+    "totalPages": 3
+  },
+  "data": [
+    {
+      "_id": "66b1f2c3d4e5f6a7b8c9d0e1",
+      "productName": "Organic Apples",
+      "description": "Fresh apples",
+      "imageUrl": "https://example.com/products/apples.jpg",
+      "categoryId": "66b1f2c3d4e5f6a7b8c9d0e2",
+      "storeId": "66b1f2c3d4e5f6a7b8c9d0e3",
+      "storeManagerId": "66b1f2c3d4e5f6a7b8c9d0e4",
+      "regularPrice": 100,
+      "discountedPrice": 80,
+      "unit": "kg",
+      "stockQuantity": 10,
+      "createdAt": "2026-12-18T10:30:00.000Z",
+      "updatedAt": "2026-12-18T10:30:00.000Z",
+      "category": { "...": "category document" },
+      "store": { "...": "store document" }
+    }
+  ]
+}
+```
+
+- `pagination.total` is the total number of matching active-store products.
+- `pagination.page` is the requested current page.
+- `pagination.limit` is the number of products per page.
+- `pagination.totalPages` is `Math.ceil(total / limit)`, or `0` when there are no matches.
+- An out-of-range page returns `200` with an empty `data` array and the normal pagination metadata.
+
+### Response and Error Behavior
+
+- `GET /api/products` returns `{ "status": "success", "pagination": { ... }, "data": [ ... ] }`.
+- `GET /api/products/:id` returns `{ "status": "success", "data": { ...product, "category": ..., "store": ... } }`.
+- `POST /api/products` returns `201` with `{ "status": "success", "message": "Product created successfully.", "data": { ... } }`.
+- `PATCH /api/products/:id` returns `200` with `{ "status": "success", "message": "Product updated successfully.", "data": { ... } }`.
+- `DELETE /api/products/:id` returns `200` with `{ "status": "success", "message": "Product deleted successfully." }`.
+
+Errors use the shared `{ "status": "error", "message": "<reason>" }` envelope:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Invalid product/category/store ObjectId; non-object body; missing, blank, non-string, or too-long fields; invalid `imageUrl`; invalid prices or stock quantity; `discountedPrice` not lower than `regularPrice`; unexpected body fields; empty `PATCH`; invalid/unknown query parameters; empty or oversized search |
+| `401` | Missing or invalid session on a protected product route |
+| `403` | Authenticated role is not `ADMIN` or `STORE_MANAGER`; `STORE_MANAGER` has no assigned store; `STORE_MANAGER` attempts to create for, update, delete, or move a product outside the assigned store |
+| `404` | Valid ObjectId does not match a product, category, or store; public detail for a product belonging to an inactive or missing store |
+| `500` | Unexpected server/database error; returns the generic `"Internal server error."` message without exposing stack traces, MongoDB internals, or credentials |
+
+### Product Image Handling
+
+The backend currently has no image-upload or cloud-storage provider dependency or configuration (no upload middleware, storage SDK, or storage environment variables are present). Product create/update therefore accepts a validated `imageUrl` string restricted to valid `http://` or `https://` URLs. No storage credentials are exposed, no provider was invented, and no unrelated dependency was added. Actual file-upload / image-storage integration remains pending for a later step.
