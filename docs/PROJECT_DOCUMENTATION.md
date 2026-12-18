@@ -33,7 +33,8 @@ greenbasket-server/
 │   ├── controllers/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── category.controller.ts  # Category API handlers
-│   │   └── product.controller.ts   # Product API handlers
+│   │   ├── product.controller.ts   # Product API handlers
+│   │   └── store.controller.ts     # Store Management API handlers
 │   ├── lib/
 │   │   └── auth.ts               # Better Auth server configuration
 │   ├── middlewares/
@@ -60,13 +61,15 @@ greenbasket-server/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── category.routes.ts    # Category API routes
 │   │   ├── product.routes.ts     # Product API routes
+│   │   ├── store.routes.ts       # Store Management API routes
 │   │   └── health.routes.ts      # GET /api/health
 │   ├── utils/
 │   │   └── http-error.ts         # HTTP error + safe MongoDB error mapping
 │   ├── validations/
 │   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
 │   │   ├── category.validation.ts # Category request validation
-│   │   └── product.validation.ts  # Product body/query validation
+│   │   ├── product.validation.ts  # Product body/query validation
+│   │   └── store.validation.ts    # Store body, ID, and query validation
 │   ├── app.ts                    # Express app, CORS, Better Auth mount, routes
 │   └── server.ts                 # Startup, MongoDB connection, shutdown handling
 ├── .env                          # Local secrets (gitignored)
@@ -664,3 +667,157 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 - Added `isActive` to `user.additionalFields` in `src/lib/auth.ts` (`type: "boolean"`, `required: false`, `defaultValue: true`, `input: false`). This is additive; existing role behavior and public registration roles are unchanged.
 - Added `databaseHooks.session.create.before` in `src/lib/auth.ts` to reject session creation for deactivated `STORE_MANAGER` accounts while leaving all other sign-ins unchanged.
 - Updated `requireAuth` in `src/middlewares/auth.middleware.ts` to check the current activation status for `STORE_MANAGER` sessions. Existing `requireRoles` and `requireAdmin` behavior and all existing Category, Product, and Authentication APIs remain intact.
+
+---
+
+## 10. Store Management API
+
+Store endpoints are implemented in `src/routes/store.routes.ts` and `src/controllers/store.controller.ts`, with body, ID, and query validation in `src/validations/store.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Store` type, `getStoresCollection()`, `getProductsCollection()`, `getOrdersCollection()`, and the existing Better Auth `user` collection through `getDb()`. No Store collection, Store fields, indexes, seed data, or dependencies were added.
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/stores` | `ADMIN` session | `200` paginated list of all stores with safe manager profiles |
+| `GET /api/stores/:id` | `ADMIN` session | `200` single store with its safe manager profile |
+| `POST /api/stores` | `ADMIN` session | `201` created store with its safe manager profile |
+| `PATCH /api/stores/:id` | `ADMIN` session | `200` updated store with its safe manager profile |
+| `DELETE /api/stores/:id` | `ADMIN` session | `200` deletion confirmation |
+
+Every Store route runs `requireAuth` followed by `requireAdmin`:
+
+- Unauthenticated requests return `401` with `{ "status": "error", "message": "Authentication is required." }`.
+- Authenticated non-admin sessions (`NORMAL_USER`, `STORE_MANAGER`, or other non-admin roles) return `403` with `{ "status": "error", "message": "Admin access is required." }`.
+- Roles, manager IDs, and ownership data supplied in request bodies, headers, or query parameters are never trusted for authorization. Admin access comes only from the server-side Better Auth session; the assigned manager comes only from the validated `storeManagerId`.
+- Deactivated `STORE_MANAGER` accounts remain blocked by the existing authentication/activation rules.
+
+### Store Response Shape
+
+Store responses include the existing Store fields plus a populated `storeManager` safe profile:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "_id": "66b1f2c3d4e5f6a7b8c9d0e1",
+    "storeName": "GreenBasket Dhanmondi",
+    "description": "Fresh groceries and daily essentials",
+    "address": "12 Road 5, Dhanmondi, Dhaka",
+    "contactNumber": "+880 1712-345678",
+    "email": "dhanmondi@greenbasket.example.com",
+    "storeManagerId": "66b1f2c3d4e5f6a7b8c9d0e2",
+    "storeManager": {
+      "_id": "66b1f2c3d4e5f6a7b8c9d0e2",
+      "name": "Sarah Rahman",
+      "email": "sarah@example.com",
+      "image": "https://example.com/avatar.jpg",
+      "isActive": true,
+      "createdAt": "2026-12-18T10:30:00.000Z"
+    },
+    "isActive": true,
+    "createdAt": "2026-12-18T10:30:00.000Z",
+    "updatedAt": "2026-12-18T10:30:00.000Z"
+  }
+}
+```
+
+- Store fields: `_id`, `storeName`, `description`, `address`, `contactNumber`, `email`, `storeManagerId`, `storeManager`, `isActive`, `createdAt`, `updatedAt`.
+- `email` is returned as the stored string or `null` when no email was stored.
+- `storeManagerId` is the Better Auth `user` ObjectId for the assigned Store Manager.
+- `storeManager` contains only the safe profile fields `_id`, `name`, `email`, `image` (`null` when unavailable), `isActive` (`true` unless stored as `false`), and `createdAt`. Passwords, accounts, sessions, tokens, `role`, `emailVerified`, and other auth internals are never returned. If a referenced user is missing or is not a `STORE_MANAGER`, `storeManager` is `null`.
+- `isActive` reflects the Store's active status (`true` only when stored as `true`).
+
+### Listing Stores
+
+`GET /api/stores`
+
+| Query Parameter | Type | Default | Validation and Behavior |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | Positive integer; invalid values return `400` |
+| `limit` | integer | `10` | Positive integer between `1` and `100`; invalid values return `400` |
+
+- Returns all stores regardless of active status; no active-only filter is applied.
+- Results are ordered deterministically by `createdAt` descending, then `_id` ascending.
+- Unknown query parameters, repeated parameters, malformed numbers, and out-of-range values return `400`.
+- Pagination metadata uses `total`, `page`, `limit`, and `totalPages` (`Math.ceil(total / limit)`, or `0` when `total` is `0`).
+- An out-of-range page returns `200` with an empty `data` array and normal metadata.
+- Response structure: `{ "status": "success", "pagination": { ... }, "data": [ ... ] }`. Each item uses the Store response shape above.
+- `GET /api/stores/:id` returns `{ "status": "success", "data": { ... } }` using the same Store response shape.
+
+`GET /api/stores/:id`
+
+- `:id` must be a 24-character hexadecimal MongoDB ObjectId; invalid IDs return `400` with `"Invalid store ID. Expected a 24-character hexadecimal MongoDB ObjectId."`.
+- A valid ID with no matching Store returns `404` with `"Store not found."`.
+- Returns the same Store response shape including the assigned safe `storeManager` profile.
+
+### Creating a Store
+
+`POST /api/stores`
+
+| Field | Type | Required | Validation and Behavior |
+| --- | --- | --- | --- |
+| `storeName` | string | Yes | Trimmed; non-empty; maximum 150 characters |
+| `description` | string | Yes | Trimmed; non-empty; maximum 2000 characters |
+| `address` | string | Yes | Trimmed; non-empty; maximum 500 characters |
+| `contactNumber` | string | Yes | Trimmed; 5-30 characters; starts with a digit or `+` and may contain digits, spaces, `+`, `-`, parentheses, or dots |
+| `email` | string | No | When provided: trimmed; non-empty; maximum 254 characters; valid email format. If omitted, no email is stored and `email` is returned as `null` |
+| `storeManagerId` | ObjectId string | Yes | 24-character hexadecimal MongoDB ObjectId of an existing, active user whose stored role is `STORE_MANAGER` |
+| `isActive` | boolean | Server-managed | Not accepted on `POST`; new stores are created with `isActive: true` |
+| `createdAt`, `updatedAt` | Date | Server-managed | Both set by the server to the creation time |
+
+- Missing, `null`, blank, non-string, or oversized required fields return `400`.
+- Unexpected body fields are rejected with `400` and are never persisted. This includes client-supplied `isActive`, `role`, `ownerId`, `storeManager` objects, `_id`, `createdAt`, and `updatedAt`.
+- Assigned manager validation:
+  - Malformed `storeManagerId` returns `400`.
+  - A valid ObjectId that does not match an existing Better Auth `user` returns `404` with `"Store manager not found."`.
+  - An existing user whose stored role is not `STORE_MANAGER` (for example `ADMIN` or `NORMAL_USER`) returns `400` with `"The assigned user must have the STORE_MANAGER role."`.
+  - A user with stored `isActive: false` returns `400` with `"The assigned store manager account is inactive."`.
+  - Existing manager accounts without an `isActive` field are treated as active (`isActive !== false`), matching the Step 4 compatibility rule.
+- Ownership is stored securely: `storeManagerId` is saved as a MongoDB `ObjectId` only after server-side validation of the referenced Better Auth user; `isActive` and timestamps are derived by the server.
+- Success: `201` with `{ "status": "success", "message": "Store created successfully.", "data": { ...storeWithManager } }`.
+
+### Updating a Store
+
+`PATCH /api/stores/:id`
+
+- `:id` is validated as a 24-character hexadecimal ObjectId (`400` when malformed; `404` when no Store matches).
+- Allowed fields are `storeName`, `description`, `address`, `contactNumber`, `email`, `storeManagerId`, and `isActive`. Each supplied field is validated with the same rules as creation, except `isActive` must be a boolean.
+- At least one allowed field is required; an empty body returns `400`.
+- Unexpected fields (for example `role`, `ownerId`, `storeManager`, `_id`, `createdAt`, `updatedAt`, or any unknown key) are rejected with `400` and are never persisted.
+- Client-supplied ownership objects/roles are never trusted; the only assignment change accepted is a validated `storeManagerId`.
+- If `storeManagerId` changes from the current assigned manager, the new user must exist, have stored role `STORE_MANAGER`, and be active; otherwise the same `404`/`400` assignment errors apply and no Store update is made.
+- Supplying the same `storeManagerId` as the current value is not treated as a reassignment.
+- When the assigned manager changes, existing products in that Store have their derived `storeManagerId` and `updatedAt` synchronized to the new manager so product ownership data stays consistent. Product API ownership checks continue to use the Store's assigned manager and Store ID.
+- `createdAt` is preserved; `updatedAt` is set to the server update time. `isActive` allows an admin to mark a store inactive or active using the existing Store field.
+- Success: `200` with `{ "status": "success", "message": "Store updated successfully.", "data": { ...storeWithManager } }`.
+
+### Deleting a Store Safely
+
+`DELETE /api/stores/:id`
+
+- `:id` is validated as a 24-character hexadecimal ObjectId (`400` when malformed; `404` when no Store matches).
+- Before deletion, the API checks both `products.storeId` and `orders.storeId` for references to the Store:
+  - If any product references the Store, deletion is refused with `409` and `"Store cannot be deleted because it is referenced by existing products."`.
+  - Otherwise, if any order references the Store, deletion is refused with `409` and `"Store cannot be deleted because it is referenced by existing orders."`.
+- A conflict leaves the Store and all referencing records unchanged.
+- If no dependent products or orders exist, only the matching Store document is deleted; no cascade deletion of other collections is performed and no orphaned records are left by the API.
+- Success: `200` with `{ "status": "success", "message": "Store deleted successfully." }`.
+
+### Error Responses
+
+Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Invalid Store or manager ObjectId; missing/blank/non-string/oversized fields; invalid contact number or email; malformed query parameters; unexpected body fields; empty `PATCH`; empty or non-object body; non-boolean `isActive`; assigning a non-manager or inactive manager |
+| `401` | Missing, expired, or revoked session on any Store route |
+| `403` | Authenticated non-admin role (`NORMAL_USER`, `STORE_MANAGER`, or other non-admin) |
+| `404` | Valid Store ObjectId that does not match an existing Store; valid manager ObjectId that does not match an existing Better Auth user |
+| `409` | Deleting a Store still referenced by products or orders |
+| `500` | Unexpected server/database error; returns the generic `"Internal server error."` message without exposing stack traces, MongoDB internals, or credentials |
+
+### Notes
+
+- Store endpoints do not modify the existing public Category or Product API visibility rules; Product API ownership checks remain intact.
+- Existing Admin Store Manager activation/deactivation APIs remain unchanged and continue to manage `STORE_MANAGER` account status.
+- No seed or fake Store records were added; verification data is created temporarily and removed after tests.

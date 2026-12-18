@@ -11,6 +11,7 @@ import { adminStoreManagerRouter } from "./routes/admin-store-manager.routes.js"
 import { categoryRouter } from "./routes/category.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import { productRouter } from "./routes/product.routes.js";
+import { storeRouter } from "./routes/store.routes.js";
 
 export const app = express();
 
@@ -40,6 +41,7 @@ app.use("/api", healthRouter);
 app.use("/api", categoryRouter);
 app.use("/api", productRouter);
 app.use("/api", adminStoreManagerRouter);
+app.use("/api", storeRouter);
 
 const notFoundHandler: RequestHandler = (request, response) => {
   response.status(404).json({
