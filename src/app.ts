@@ -1,0 +1,71 @@
+import { toNodeHandler } from "better-auth/node";
+import cors from "cors";
+import express, {
+  type ErrorRequestHandler,
+  type RequestHandler,
+} from "express";
+
+import { env } from "./config/env.js";
+import { auth } from "./lib/auth.js";
+import { healthRouter } from "./routes/health.routes.js";
+
+export const app = express();
+
+app.disable("x-powered-by");
+
+const corsOptions: cors.CorsOptions = {
+  origin(origin, callback) {
+    // Allow the configured frontend origin and non-browser requests without an Origin header.
+    if (!origin || origin === env.clientUrl) {
+      callback(null, true);
+      return;
+    }
+
+    callback(null, false);
+  },
+  credentials: true,
+};
+
+app.use(cors(corsOptions));
+
+// Better Auth must run before express.json() so it can read the raw request body.
+app.all("/api/auth/*splat", toNodeHandler(auth));
+
+app.use(express.json());
+
+app.use("/api", healthRouter);
+
+const notFoundHandler: RequestHandler = (request, response) => {
+  response.status(404).json({
+    status: "error",
+    message: `Route not found: ${request.method} ${request.originalUrl}`,
+  });
+};
+
+app.use(notFoundHandler);
+
+const errorHandler: ErrorRequestHandler = (error, _request, response, _next) => {
+  console.error("[server] Unhandled request error:", error);
+
+  const statusCode =
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    typeof error.status === "number" &&
+    error.status >= 400 &&
+    error.status < 600
+      ? error.status
+      : 500;
+
+  response.status(statusCode).json({
+    status: "error",
+    message:
+      statusCode === 500
+        ? "Internal server error."
+        : error instanceof Error
+          ? error.message
+          : "Request failed.",
+  });
+};
+
+app.use(errorHandler);
