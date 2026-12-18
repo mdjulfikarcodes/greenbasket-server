@@ -32,6 +32,7 @@ greenbasket-server/
 │   │   └── domain.ts             # Payment/order constants and types
 │   ├── controllers/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
+│   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
@@ -59,6 +60,7 @@ greenbasket-server/
 │   │   └── index.ts
 │   ├── routes/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
+│   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   ├── store.routes.ts       # Store Management API routes
@@ -67,6 +69,7 @@ greenbasket-server/
 │   │   └── http-error.ts         # HTTP error + safe MongoDB error mapping
 │   ├── validations/
 │   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
+│   │   ├── cart.validation.ts     # Cart body, ID, and query validation
 │   │   ├── category.validation.ts # Category request validation
 │   │   ├── product.validation.ts  # Product body/query validation
 │   │   └── store.validation.ts    # Store body, ID, and query validation
@@ -821,3 +824,141 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 - Store endpoints do not modify the existing public Category or Product API visibility rules; Product API ownership checks remain intact.
 - Existing Admin Store Manager activation/deactivation APIs remain unchanged and continue to manage `STORE_MANAGER` account status.
 - No seed or fake Store records were added; verification data is created temporarily and removed after tests.
+
+---
+
+## 11. Cart Management API
+
+Cart endpoints are implemented in `src/routes/cart.routes.ts` and `src/controllers/cart.controller.ts`, with body, ID, and query validation in `src/validations/cart.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Cart` type, `getCartsCollection()`, `getProductsCollection()`, `getStoresCollection()`, `requireAuth`, `requireRoles`, `HttpError`, and `mapMongoError`. No duplicate models, collections, fields, indexes, seed data, or dependencies were added. Checkout, order creation, payment, and delivery flows are not part of this API.
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/cart` | `NORMAL_USER` session | `200` authenticated customer's cart with current product/store data and totals |
+| `POST /api/cart/items` | `NORMAL_USER` session | `201` add a product or increase its existing quantity in the customer's cart |
+| `PATCH /api/cart/items/:productId` | `NORMAL_USER` session | `200` set the quantity of an existing cart item |
+| `DELETE /api/cart/items/:productId` | `NORMAL_USER` session | `200` remove an item from the customer's cart |
+
+Every Cart route runs `requireAuth` followed by `requireRoles("NORMAL_USER")`:
+
+- Unauthenticated requests return `401` with `{ "status": "error", "message": "Authentication is required." }`.
+- Authenticated sessions whose server-side role is not `NORMAL_USER` (including `ADMIN` and `STORE_MANAGER`) return `403` with `{ "status": "error", "message": "Insufficient permissions for this operation." }`.
+- The customer ID is derived only from the authenticated Better Auth session (`session.user.id`) as a MongoDB `ObjectId`. `customerId` is never accepted from request bodies, query parameters, or headers.
+- Every cart read/write query is scoped by the authenticated customer's `customerId`, so a customer can only view or modify their own cart and receives `404` when trying to update or remove an item that is not in their own cart.
+- All request bodies and query parameters are strictly validated. Unexpected fields such as `customerId`, `unitPrice`, `price`, `subtotal`, or `productName` are rejected with `400` and are never persisted.
+- Any query parameter on a Cart endpoint returns `400`; unknown query parameters and `customerId` spoofing attempts are never used to resolve the cart.
+
+### Cart Response Shape
+
+All Cart endpoints return the same `data` structure:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "_id": "66b1f2c3d4e5f6a7b8c9d0e1",
+    "customerId": "66b1f2c3d4e5f6a7b8c9d0e2",
+    "items": [
+      {
+        "productId": "66b1f2c3d4e5f6a7b8c9d0e3",
+        "productName": "Organic Apples",
+        "imageUrl": "https://example.com/products/apples.jpg",
+        "storeId": "66b1f2c3d4e5f6a7b8c9d0e4",
+        "storeName": "GreenBasket Dhanmondi",
+        "unitPrice": 80,
+        "unit": "kg",
+        "quantity": 2,
+        "stockQuantity": 10,
+        "subtotal": 160
+      }
+    ],
+    "totalQuantity": 2,
+    "subtotal": 160,
+    "createdAt": "2026-12-18T10:30:00.000Z",
+    "updatedAt": "2026-12-18T10:30:00.000Z"
+  }
+}
+```
+
+- `_id` is the cart document ID (`null` when the customer has never created a cart).
+- `customerId` is the authenticated customer's Better Auth `user` ObjectId.
+- Each item includes `productId`, `productName`, `imageUrl`, `storeId`, `storeName`, `unitPrice`, `unit`, `quantity`, `stockQuantity`, and `subtotal`.
+- `unitPrice` is the product's current effective price: `discountedPrice` when present, otherwise `regularPrice`. Prices are always read from the current product document in MongoDB; client-supplied prices are never accepted.
+- `subtotal` is `unitPrice * quantity`; cart `subtotal` is the sum of item subtotals. Monetary values are rounded to two decimal places.
+- `totalQuantity` is the sum of item quantities currently included in the cart.
+- Cart calculations join current `products` and `stores` documents. An item is excluded from the returned `items` list and from `totalQuantity`/`subtotal` when its product no longer exists, or its store is missing or has `isActive: false`. The stored cart document is not mutated by `GET`.
+- If the customer has no cart or no eligible items, the API returns `200` with `items: []`, `totalQuantity: 0`, and `subtotal: 0`. `GET /api/cart` does not create a cart document.
+
+### Viewing the Cart
+
+`GET /api/cart`
+
+- Returns the authenticated customer's cart using current product and store data.
+- Success: `200` with `{ "status": "success", "data": { ...cart } }`.
+
+### Adding a Product to the Cart
+
+`POST /api/cart/items`
+
+| Field | Type | Required | Validation and Behavior |
+| --- | --- | --- | --- |
+| `productId` | ObjectId string | Yes | 24-character hexadecimal MongoDB ObjectId of an existing product whose store is active |
+| `quantity` | integer | Yes | Positive safe integer (`>= 1`) |
+
+- Missing, `null`, malformed, or unexpected fields return `400`, including client-supplied `customerId`, prices, names, or totals.
+- Product/store validation:
+  - A product ID that does not match an existing product returns `404` with `"Product not found."`.
+  - A product whose store is missing or has `isActive: false` returns `404` with `"Product is not available because its store is inactive."`.
+- Stock validation uses the current `products.stockQuantity`:
+  - Out-of-stock products return `409` with `"Product is out of stock."`.
+  - A quantity exceeding available stock returns `409` with `"Insufficient stock. Only <n> unit(s) available."`.
+- If the product is already in the cart, the API increases its existing quantity instead of creating a duplicate item. The combined quantity is validated against available stock; rejected requests leave the cart unchanged.
+- If the product is not yet in the cart, a new item is appended. A cart document is created on the first successful add and linked to the authenticated `customerId`.
+- The response is the full updated cart including current product/store data and recalculated totals.
+- Success: `201` with `{ "status": "success", "message": "Product added to cart successfully.", "data": { ...cart } }`.
+
+### Updating a Cart Item Quantity
+
+`PATCH /api/cart/items/:productId`
+
+| Field | Type | Required | Validation and Behavior |
+| --- | --- | --- | --- |
+| `productId` (URL) | ObjectId string | Yes | 24-character hexadecimal MongoDB ObjectId; invalid IDs return `400` |
+| `quantity` (body) | integer | Yes | Positive safe integer (`>= 1`); values below `1`, non-integers, strings, `null`, or missing values return `400` |
+
+- Only the `quantity` body field is accepted. Unexpected fields such as `customerId`, `productId`, prices, or totals return `400`.
+- The item must exist in the authenticated customer's own cart; if no cart exists or the product is not in it, the API returns `404` with `"Cart item not found."`.
+- The product and its store are re-validated (`404` when missing/unavailable), and the requested quantity must not exceed current stock (`409` when it does). Rejected updates leave the cart unchanged.
+- Success: `200` with `{ "status": "success", "message": "Cart item quantity updated successfully.", "data": { ...cart } }`.
+
+### Removing a Cart Item
+
+`DELETE /api/cart/items/:productId`
+
+- `:productId` must be a 24-character hexadecimal MongoDB ObjectId (`400` when malformed).
+- No request body fields or query parameters are accepted; supplying any returns `400`.
+- Only the authenticated customer's cart is modified. If no cart exists or the product is not in the customer's cart, the API returns `404` with `"Cart item not found."`.
+- Removing the last item leaves the cart document with an empty `items` array so the customer can continue using the same cart.
+- Success: `200` with `{ "status": "success", "message": "Cart item removed successfully.", "data": { ...cart } }`.
+
+### Error Responses
+
+Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Invalid product ObjectId; non-object body; missing/`null`/non-integer/non-positive `quantity`; unexpected body fields (including `customerId` or prices); unexpected query parameters; non-empty body on `DELETE` |
+| `401` | Missing, expired, or revoked session on any Cart route |
+| `403` | Authenticated role is not `NORMAL_USER` (including `ADMIN` and `STORE_MANAGER`) |
+| `404` | Product does not exist; product's store is missing or inactive; cart item not found in the authenticated customer's cart |
+| `409` | Product is out of stock or requested quantity exceeds available stock |
+| `500` | Unexpected server/database error; returns the generic `"Internal server error."` message without exposing stack traces, MongoDB internals, or credentials |
+
+### Notes
+
+- Cart operations use the existing `carts` collection, its unique `customerId` index, and existing `Product`/`Store` references. No new collection, field, or index was added.
+- Customer isolation is enforced by scoping every query to the session-derived `customerId`; another customer's cart cannot be read or modified through any Cart endpoint.
+- Existing Auth, Category, Product, Admin Store Manager, and Store Management APIs are unchanged and remain functional.
+- Checkout, order creation/management, payments, and delivery information are intentionally out of scope and were not implemented.
+- No seed or fake cart records were added; verification data was created temporarily and removed after tests.
