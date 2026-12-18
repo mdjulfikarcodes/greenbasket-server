@@ -1,8 +1,34 @@
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { APIError, betterAuth, type StandardSchemaV1 } from "better-auth";
+import { ObjectId } from "mongodb";
 
 import { getDb, getMongoClient } from "../config/db.js";
 import { env } from "../config/env.js";
+
+const AUTH_USER_COLLECTION = "user";
+const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+
+interface AuthUserActivationRecord {
+  _id: ObjectId;
+  role?: unknown;
+  isActive?: unknown;
+}
+
+function parseAuthUserId(value: unknown): ObjectId | null {
+  if (value instanceof ObjectId) {
+    return value;
+  }
+
+  if (
+    typeof value === "string" &&
+    OBJECT_ID_PATTERN.test(value) &&
+    ObjectId.isValid(value)
+  ) {
+    return new ObjectId(value);
+  }
+
+  return null;
+}
 
 export const USER_ROLES = ["NORMAL_USER", "STORE_MANAGER"] as const;
 
@@ -85,6 +111,12 @@ export const auth = betterAuth({
           input: roleInputValidator,
         },
       },
+      isActive: {
+        type: "boolean",
+        required: false,
+        defaultValue: true,
+        input: false,
+      },
     },
   },
   databaseHooks: {
@@ -107,6 +139,33 @@ export const auth = betterAuth({
           if ("role" in user && user.role !== undefined) {
             throw new APIError("BAD_REQUEST", {
               message: "Role cannot be changed after registration.",
+            });
+          }
+        },
+      },
+    },
+    session: {
+      create: {
+        before: async (session) => {
+          const userId = parseAuthUserId(
+            (session as { userId?: unknown }).userId,
+          );
+
+          if (!userId) {
+            return;
+          }
+
+          const user = await getDb()
+            .collection<AuthUserActivationRecord>(AUTH_USER_COLLECTION)
+            .findOne(
+              { _id: userId },
+              { projection: { role: 1, isActive: 1 } },
+            );
+
+          if (user?.role === "STORE_MANAGER" && user.isActive === false) {
+            throw new APIError("FORBIDDEN", {
+              message:
+                "This store manager account has been deactivated. Contact an administrator.",
             });
           }
         },

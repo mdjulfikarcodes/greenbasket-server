@@ -31,6 +31,7 @@ greenbasket-server/
 │   │   ├── collections.ts        # Domain collection names
 │   │   └── domain.ts             # Payment/order constants and types
 │   ├── controllers/
+│   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── category.controller.ts  # Category API handlers
 │   │   └── product.controller.ts   # Product API handlers
 │   ├── lib/
@@ -56,12 +57,14 @@ greenbasket-server/
 │   │   ├── transaction.types.ts
 │   │   └── index.ts
 │   ├── routes/
+│   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── category.routes.ts    # Category API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   └── health.routes.ts      # GET /api/health
 │   ├── utils/
 │   │   └── http-error.ts         # HTTP error + safe MongoDB error mapping
 │   ├── validations/
+│   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
 │   │   ├── category.validation.ts # Category request validation
 │   │   └── product.validation.ts  # Product body/query validation
 │   ├── app.ts                    # Express app, CORS, Better Auth mount, routes
@@ -202,7 +205,8 @@ Implemented in `src/lib/auth.ts` with `betterAuth()` and `mongodbAdapter()`.
 | Trusted origins | `[CLIENT_URL]` (the frontend origin) |
 | Email and password | Enabled; minimum password length `6` (matches frontend validation), maximum `128` |
 | Google OAuth | Registered only when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are non-empty |
-| Session management | Handled by Better Auth (`get-session`, sign-out, session cookies) |
+| Account activation | Additional Better Auth user boolean `isActive` (default `true`, client input disabled) |
+| Session management | Handled by Better Auth (`get-session`, sign-out, session cookies); deactivated `STORE_MANAGER` accounts are blocked from session creation |
 
 ### User Roles
 
@@ -213,7 +217,16 @@ Implemented in `src/lib/auth.ts` with `betterAuth()` and `mongodbAdapter()`.
 - A `databaseHooks.user.update.before` hook rejects attempts to change `role` through `update-user` after registration.
 - This role list intentionally does not include `ADMIN`; users cannot register as an administrator.
 - Category management endpoints additionally authorize sessions whose stored `user.role` is `ADMIN`. Public registration remains unchanged and no public admin registration endpoint exists; admin accounts are provisioned outside public sign-up (for example, by an operator setting `role: "ADMIN"` on an existing Better Auth `user` document).
-- Product management endpoints authorize `ADMIN` and `STORE_MANAGER` sessions through the shared `requireAuth` + `requireRoles(...)` middleware in `src/middlewares/auth.middleware.ts`. `NORMAL_USER` receives `403`.
+- Product management and Admin Store Manager management endpoints authorize server-side session roles through the shared `requireAuth` / `requireRoles(...)` / `requireAdmin` middleware in `src/middlewares/auth.middleware.ts`. `NORMAL_USER` receives `403`.
+
+### Store Manager Account Activation
+
+- Better Auth's `user.additionalFields` declares `isActive` as a boolean field with `defaultValue: true` and `input: false`. New registrations are active by default, and clients cannot set or clear `isActive` through sign-up or `update-user`.
+- Existing user documents without an `isActive` field are treated as active (`isActive !== false`) for backward compatibility.
+- `databaseHooks.session.create.before` rejects new session creation with `403` when the target user has role `STORE_MANAGER` and `isActive: false`.
+- `requireAuth` checks the current database activation status for authenticated `STORE_MANAGER` sessions and returns `403` with `"This store manager account is deactivated."` if the account is deactivated or missing. This protects all protected APIs using `requireAuth`, including Product and Admin routes.
+- Admin deactivation updates the Better Auth `user` document (`isActive: false`, `updatedAt`) and deletes that manager's Better Auth `session` documents, invalidating existing cookies immediately. Reactivation sets `isActive: true`; the manager must sign in again to obtain a new session.
+- No separate users collection or Better Auth admin plugin was added; the existing Better Auth `user` and `session` collections are reused directly.
 
 ### CORS and Cookies
 
@@ -275,10 +288,13 @@ All authentication features are exposed by Better Auth's built-in handler; no cu
 | `POST /api/auth/sign-in/email` | Email/password login and session cookie creation |
 | `POST /api/auth/sign-in/social` | Social sign-in start (for example `{ "provider": "google", "callbackURL": "/" }`) |
 | `GET /api/auth/callback/google` | Google OAuth callback (only functional when Google credentials are configured) |
-| `GET /api/auth/get-session` | Returns the current session and user (including `role`), or `null` |
+| `GET /api/auth/get-session` | Returns the current session and user (including `role` and `isActive`), or `null` |
 | `POST /api/auth/sign-out` | Ends the current session and clears the session cookie |
-| `POST /api/auth/update-user` | Updates allowed profile fields (role changes are rejected) |
+| `POST /api/auth/update-user` | Updates allowed profile fields (`role` and `isActive` cannot be changed) |
 | `GET /api/auth/ok` | Better Auth health/readiness check |
+
+- Sign-in for a deactivated `STORE_MANAGER` (`isActive: false`) is rejected with `403` by the `databaseHooks.session.create.before` hook, and no session is created.
+- `GET /api/auth/get-session` exposes the account's activation status as `user.isActive`.
 
 Example registration request:
 
@@ -308,7 +324,7 @@ Category endpoints are implemented in `src/routes/category.routes.ts` and `src/c
 
 | Guard | Behavior |
 | --- | --- |
-| `requireAuth` (`src/middlewares/auth.middleware.ts`) | Resolves the Better Auth session from request cookies with `auth.api.getSession()` and `fromNodeHeaders(request.headers)`. Returns `401` with `{ "status": "error", "message": "Authentication is required." }` when no valid session exists. |
+| `requireAuth` (`src/middlewares/auth.middleware.ts`) | Resolves the Better Auth session from request cookies with `auth.api.getSession()` and `fromNodeHeaders(request.headers)`. Returns `401` with `{ "status": "error", "message": "Authentication is required." }` when no valid session exists. For `STORE_MANAGER` sessions, it also checks the current `isActive` value in MongoDB and returns `403` with `{ "status": "error", "message": "This store manager account is deactivated." }` when deactivated. |
 | `requireAdmin` (`src/middlewares/auth.middleware.ts`) | Runs after `requireAuth` and checks that the server-side session user has `role === "ADMIN"`. Returns `401` if authentication did not run, or `403` with `{ "status": "error", "message": "Admin access is required." }` for any non-admin role. |
 
 - Role values supplied in the request body or request headers are never used for authorization.
@@ -400,6 +416,7 @@ Product endpoints are implemented in `src/routes/product.routes.ts` and `src/con
 Protected routes run `requireAuth` followed by `requireRoles("ADMIN", "STORE_MANAGER")`:
 
 - `requireAuth` resolves the Better Auth session from request cookies server-side and returns `401` when no valid session exists.
+- For `STORE_MANAGER` sessions, `requireAuth` also checks the current `isActive` value in MongoDB and returns `403` when the account is deactivated. Deactivated managers also cannot create new sessions, and their existing sessions are revoked on deactivation.
 - `requireRoles` checks the server-side session user's `role`. Any role other than `ADMIN` or `STORE_MANAGER` (including `NORMAL_USER`) receives `403` with `"Insufficient permissions for this operation."`.
 - Role values and ownership identifiers supplied in request bodies, headers, or query strings are never trusted for authorization.
 
@@ -418,6 +435,7 @@ Protected routes run `requireAuth` followed by `requireRoles("ADMIN", "STORE_MAN
 - `POST /api/products`: `storeId` and `storeManagerId` are derived from the assigned store. `storeId` may be omitted; if supplied it must equal the assigned store's `_id` or the request returns `403`. A client-supplied `storeManagerId` is rejected with `400`.
 - `PATCH /api/products/:id` and `DELETE /api/products/:id`: only products whose `storeId` equals the manager's assigned store are allowed. Attempting to modify or delete another store's product returns `403`. Supplying a different `storeId` in a `PATCH` returns `403`, and ownership fields such as `storeManagerId` cannot be changed.
 - Managers cannot use URL parameters, body fields, or query parameters to access another manager's protected product operations.
+- A deactivated `STORE_MANAGER` account is blocked from all protected product operations: revoked sessions return `401`, sign-in is rejected with `403`, and any stale session returns `403` from `requireAuth`.
 
 ### Request Fields (`POST` and `PATCH`)
 
@@ -521,3 +539,128 @@ Errors use the shared `{ "status": "error", "message": "<reason>" }` envelope:
 ### Product Image Handling
 
 The backend currently has no image-upload or cloud-storage provider dependency or configuration (no upload middleware, storage SDK, or storage environment variables are present). Product create/update therefore accepts a validated `imageUrl` string restricted to valid `http://` or `https://` URLs. No storage credentials are exposed, no provider was invented, and no unrelated dependency was added. Actual file-upload / image-storage integration remains pending for a later step.
+
+---
+
+## 9. Admin Store Manager Management API
+
+Admin Store Manager endpoints are implemented in `src/routes/admin-store-manager.routes.ts` and `src/controllers/admin-store-manager.controller.ts`, with ID and query validation in `src/validations/admin-store-manager.validation.ts`. They are mounted under `/api` in `src/app.ts`. The endpoints reuse the existing Better Auth `user` and `session` collections through the shared MongoDB connection (`getDb()`) and reuse `requireAuth`, `requireAdmin`, `HttpError`, and `mapMongoError`. No separate users collection, model, seed data, dependency, or unrelated API was added.
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/admin/store-managers` | `ADMIN` session | `200` paginated list of registered `STORE_MANAGER` accounts |
+| `PATCH /api/admin/store-managers/:id/activate` | `ADMIN` session | `200` account activated or already active |
+| `PATCH /api/admin/store-managers/:id/deactivate` | `ADMIN` session | `200` account deactivated or already deactivated |
+
+All three routes run `requireAuth` followed by `requireAdmin`:
+
+- Unauthenticated requests return `401` with `"Authentication is required."`.
+- Non-admin sessions (`NORMAL_USER`, active `STORE_MANAGER`, or any role other than `ADMIN`) return `403` with `"Admin access is required."`.
+- Roles supplied in request bodies, headers, or query parameters are never used for authorization; only the server-side Better Auth session user's `role` is checked.
+
+### Listing Store Managers
+
+`GET /api/admin/store-managers`
+
+- Returns only documents in the Better Auth `user` collection whose stored `role` is exactly `"STORE_MANAGER"`.
+- `ADMIN`, `NORMAL_USER`, and other roles are excluded.
+- Safe projection: only `_id`, `name`, `email`, `image`, `isActive`, and `createdAt` are read and returned. Passwords, accounts, session tokens, tokens, and other authentication internals are never queried into the response.
+- `isActive` is returned as `true` unless the stored value is exactly `false` (existing accounts without the field are treated as active).
+- `image` is returned as the stored string or `null` when unavailable.
+- Results are ordered deterministically by `createdAt` descending, then `_id` ascending.
+
+#### Query Parameters
+
+| Parameter | Type | Default | Validation and Behavior |
+| --- | --- | --- | --- |
+| `page` | integer | `1` | Positive integer; invalid values return `400` |
+| `limit` | integer | `10` | Positive integer between `1` and `100`; invalid values return `400` |
+
+- Unknown query parameters, repeated parameters, non-string values, malformed numbers, and out-of-range values return `400`.
+- Pagination metadata uses `total`, `page`, `limit`, and `totalPages` (`Math.ceil(total / limit)`, or `0` when `total` is `0`).
+- An out-of-range page returns `200` with an empty `data` array and normal metadata.
+
+Example response:
+
+```json
+{
+  "status": "success",
+  "pagination": {
+    "total": 2,
+    "page": 1,
+    "limit": 10,
+    "totalPages": 1
+  },
+  "data": [
+    {
+      "_id": "66b1f2c3d4e5f6a7b8c9d0e1",
+      "name": "Sarah Rahman",
+      "email": "sarah@example.com",
+      "image": "https://example.com/avatar.jpg",
+      "isActive": true,
+      "createdAt": "2026-12-18T10:30:00.000Z"
+    }
+  ]
+}
+```
+
+### Activation and Deactivation
+
+`PATCH /api/admin/store-managers/:id/activate`
+`PATCH /api/admin/store-managers/:id/deactivate`
+
+- `:id` must be a 24-character hexadecimal MongoDB `ObjectId`; invalid IDs return `400` with `"Invalid user ID. Expected a 24-character hexadecimal MongoDB ObjectId."`.
+- A valid ID with no matching Better Auth `user` document returns `404` with `"User not found."`.
+- The target account must exist and have stored `role: "STORE_MANAGER"`:
+  - Targeting an `ADMIN` or `NORMAL_USER` account returns `403` with `"Only STORE_MANAGER accounts can be activated or deactivated."`.
+  - An `ADMIN` targeting their own account ID returns `403` with `"Administrators cannot modify their own account through this endpoint."`.
+- Activation sets `isActive: true` and updates `updatedAt`. Deactivation sets `isActive: false` and updates `updatedAt`.
+- Repeating activation on an already-active account returns `200` with `"Store manager account is already active."` and makes no unnecessary changes. Repeating deactivation on an already-deactivated account returns `200` with `"Store manager account is already deactivated."`, and still removes any remaining sessions for that user.
+- Deactivation also deletes all Better Auth `session` documents where `userId` matches the target manager, immediately invalidating existing session cookies.
+- Activation does not restore previously revoked sessions; the manager must sign in again to obtain a fresh session.
+- No request body fields are accepted. An empty JSON object or no body is allowed; any supplied field (for example `role`, `isActive`, or `userId`) is rejected with `400` and is never used for authorization or persisted.
+- Client-supplied role, user ID, or activation values are never trusted; the target ID comes only from the validated URL path and the administrator identity comes only from the server-side session.
+- A successful response includes the safe profile object:
+
+```json
+{
+  "status": "success",
+  "message": "Store manager account deactivated successfully.",
+  "data": {
+    "_id": "66b1f2c3d4e5f6a7b8c9d0e1",
+    "name": "Sarah Rahman",
+    "email": "sarah@example.com",
+    "image": "https://example.com/avatar.jpg",
+    "isActive": false,
+    "createdAt": "2026-12-18T10:30:00.000Z"
+  }
+}
+```
+
+### Access Control for Deactivated Store Managers
+
+- Deactivation revokes all existing sessions, so old cookies receive `401` on protected routes.
+- The Better Auth `databaseHooks.session.create.before` hook rejects new session creation for deactivated store managers with `403` and `"This store manager account has been deactivated. Contact an administrator."`.
+- `requireAuth` performs a fresh database activation check for `STORE_MANAGER` sessions, so even a stale session row (for example if session revocation were bypassed) receives `403` with `"This store manager account is deactivated."` from protected routes.
+- Deactivation affects only `STORE_MANAGER` accounts and does not affect public endpoints or other roles.
+- After reactivation (`isActive: true`), the manager can sign in again and access protected Product APIs normally.
+
+### Error Responses
+
+Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Invalid `:id` ObjectId; invalid `page`/`limit` or unknown query parameters; non-object or non-empty request body on activate/deactivate |
+| `401` | Missing, expired, or revoked session on any Admin Store Manager route |
+| `403` | Authenticated non-admin role; admin targeting own account; target account is not a `STORE_MANAGER`; deactivated manager session check |
+| `404` | Valid user ObjectId that does not match an existing Better Auth `user` document |
+| `500` | Unexpected server/database error; returns the generic `"Internal server error."` message without exposing stack traces, MongoDB internals, or credentials |
+
+### Better Auth Configuration Changes
+
+- Added `isActive` to `user.additionalFields` in `src/lib/auth.ts` (`type: "boolean"`, `required: false`, `defaultValue: true`, `input: false`). This is additive; existing role behavior and public registration roles are unchanged.
+- Added `databaseHooks.session.create.before` in `src/lib/auth.ts` to reject session creation for deactivated `STORE_MANAGER` accounts while leaving all other sign-ins unchanged.
+- Updated `requireAuth` in `src/middlewares/auth.middleware.ts` to check the current activation status for `STORE_MANAGER` sessions. Existing `requireRoles` and `requireAdmin` behavior and all existing Category, Product, and Authentication APIs remain intact.

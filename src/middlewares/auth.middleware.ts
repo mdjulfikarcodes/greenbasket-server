@@ -1,10 +1,39 @@
 import { fromNodeHeaders } from "better-auth/node";
 import type { RequestHandler } from "express";
+import { ObjectId } from "mongodb";
 
+import { getDb } from "../config/db.js";
 import { auth } from "../lib/auth.js";
 
+const AUTH_USER_COLLECTION = "user";
+const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+
 interface SessionUserWithRole {
+  id?: unknown;
   role?: unknown;
+  isActive?: unknown;
+}
+
+interface AuthUserActivationRecord {
+  _id: ObjectId;
+  role?: unknown;
+  isActive?: unknown;
+}
+
+function parseSessionUserId(value: unknown): ObjectId | null {
+  if (value instanceof ObjectId) {
+    return value;
+  }
+
+  if (
+    typeof value === "string" &&
+    OBJECT_ID_PATTERN.test(value) &&
+    ObjectId.isValid(value)
+  ) {
+    return new ObjectId(value);
+  }
+
+  return null;
 }
 
 /**
@@ -23,6 +52,28 @@ export const requireAuth: RequestHandler = async (request, response, next) => {
         message: "Authentication is required.",
       });
       return;
+    }
+
+    const sessionUser = session.user as SessionUserWithRole;
+
+    if (sessionUser.role === "STORE_MANAGER") {
+      const userId = parseSessionUserId(sessionUser.id);
+      const currentUser = userId
+        ? await getDb()
+            .collection<AuthUserActivationRecord>(AUTH_USER_COLLECTION)
+            .findOne(
+              { _id: userId },
+              { projection: { isActive: 1 } },
+            )
+        : null;
+
+      if (!currentUser || currentUser.isActive === false) {
+        response.status(403).json({
+          status: "error",
+          message: "This store manager account is deactivated.",
+        });
+        return;
+      }
     }
 
     response.locals.session = session;
