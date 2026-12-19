@@ -1,4 +1,3 @@
-import { toNodeHandler } from "better-auth/node";
 import cors from "cors";
 import express, {
   type ErrorRequestHandler,
@@ -6,11 +5,11 @@ import express, {
 } from "express";
 
 import { env } from "./config/env.js";
-import { auth } from "./lib/auth.js";
 import { adminStoreManagerRouter } from "./routes/admin-store-manager.routes.js";
 import { cartRouter } from "./routes/cart.routes.js";
 import { categoryRouter } from "./routes/category.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
+import { orderRouter } from "./routes/order.routes.js";
 import { productRouter } from "./routes/product.routes.js";
 import { storeRouter } from "./routes/store.routes.js";
 
@@ -33,9 +32,6 @@ const corsOptions: cors.CorsOptions = {
 
 app.use(cors(corsOptions));
 
-// Better Auth must run before express.json() so it can read the raw request body.
-app.all("/api/auth/*splat", toNodeHandler(auth));
-
 app.use(express.json());
 
 app.use("/api", healthRouter);
@@ -44,6 +40,7 @@ app.use("/api", productRouter);
 app.use("/api", adminStoreManagerRouter);
 app.use("/api", storeRouter);
 app.use("/api", cartRouter);
+app.use("/api", orderRouter);
 
 const notFoundHandler: RequestHandler = (request, response) => {
   response.status(404).json({

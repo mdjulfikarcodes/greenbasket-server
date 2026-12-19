@@ -33,7 +33,7 @@ function readHttpUrl(name: string, value: string): string {
   return value.replace(/\/+$/, "");
 }
 
-function readPort(betterAuthUrl: string): number {
+function readPort(): number {
   const rawPort = readOptionalEnv("PORT");
 
   if (rawPort !== undefined) {
@@ -44,40 +44,23 @@ function readPort(betterAuthUrl: string): number {
     return port;
   }
 
-  const urlPort = new URL(betterAuthUrl).port;
-  if (urlPort) {
-    return Number(urlPort);
-  }
-
   return 5000;
 }
 
-const betterAuthUrl = readHttpUrl(
-  "BETTER_AUTH_URL",
-  readRequiredEnv("BETTER_AUTH_URL"),
-);
 const clientUrl = readHttpUrl("CLIENT_URL", readRequiredEnv("CLIENT_URL"));
+const authServerUrl = readHttpUrl(
+  "AUTH_SERVER_URL",
+  readOptionalEnv("AUTH_SERVER_URL") ?? clientUrl,
+);
 const mongodbUri = readRequiredEnv("MONGODB_URI");
-const betterAuthSecret = readRequiredEnv("BETTER_AUTH_SECRET");
 
 if (!/^mongodb(\+srv)?:\/\//.test(mongodbUri)) {
   throw new Error("MONGODB_URI must start with mongodb:// or mongodb+srv://.");
 }
 
-if (betterAuthSecret.length < 32) {
-  throw new Error("BETTER_AUTH_SECRET must be at least 32 characters long.");
-}
-
-const nodeEnv = readOptionalEnv("NODE_ENV") ?? "development";
-
 export const env = Object.freeze({
-  nodeEnv,
-  isProduction: nodeEnv === "production",
-  port: readPort(betterAuthUrl),
+  port: readPort(),
   mongodbUri,
-  betterAuthSecret,
-  betterAuthUrl,
   clientUrl,
-  googleClientId: readOptionalEnv("GOOGLE_CLIENT_ID"),
-  googleClientSecret: readOptionalEnv("GOOGLE_CLIENT_SECRET"),
+  authServerUrl,
 });

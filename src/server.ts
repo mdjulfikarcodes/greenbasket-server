@@ -1,7 +1,6 @@
 import { app } from "./app.js";
 import { closeDatabaseConnection, connectToDatabase } from "./config/db.js";
 import { env } from "./config/env.js";
-import { isGoogleAuthEnabled } from "./lib/auth.js";
 import { initializeDatabaseCollections } from "./models/index.js";
 
 async function startServer(): Promise<void> {
@@ -17,12 +16,8 @@ async function startServer(): Promise<void> {
     process.exit(1);
   }
 
-  console.log(
-    `[auth] Google OAuth provider is ${isGoogleAuthEnabled ? "enabled" : "disabled"}.`,
-  );
-
   const server = app.listen(env.port, () => {
-    console.log(`[server] GreenBasket API listening on ${env.betterAuthUrl}.`);
+    console.log(`[server] GreenBasket API listening on port ${env.port}.`);
     console.log(`[server] Allowed frontend origin: ${env.clientUrl}.`);
   });
 

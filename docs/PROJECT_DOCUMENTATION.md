@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides the server foundation, MongoDB connection, Better Auth authentication server, and health check used by `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, and orders), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -12,7 +12,7 @@
 | Server | Express.js 5 |
 | Language | TypeScript (`strict: true`, `NodeNext` modules) |
 | Database | MongoDB native driver (`mongodb`) |
-| Authentication | Better Auth 1.7.30 with `@better-auth/mongo-adapter` 1.7.30 |
+| Authentication | Server-side verification of Better Auth sessions hosted by `greenbasket-client` (no backend auth server) |
 | Configuration | `dotenv` |
 | CORS | `cors` |
 | Development runner | `tsx` |
@@ -23,6 +23,8 @@
 greenbasket-server/
 ├── docs/
 │   └── PROJECT_DOCUMENTATION.md
+├── tests/
+│   └── order-stock.test.ts       # Order stock decrement/restoration integration tests
 ├── src/
 │   ├── config/
 │   │   ├── db.ts                 # Reusable MongoDB connection
@@ -34,12 +36,13 @@ greenbasket-server/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
+│   │   ├── order.controller.ts     # Order creation and Store Manager order API handlers
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
 │   ├── lib/
-│   │   └── auth.ts               # Better Auth server configuration
+│   │   └── session-verifier.ts   # Trusted frontend-hosted session verification
 │   ├── middlewares/
-│   │   └── auth.middleware.ts    # Session + role guards
+│   │   └── auth.middleware.ts    # Trusted session + role guards
 │   ├── models/
 │   │   ├── collection.utils.ts   # Idempotent collection/index helpers
 │   │   ├── store.model.ts        # stores collection access + indexes
@@ -49,6 +52,10 @@ greenbasket-server/
 │   │   ├── order.model.ts        # orders collection access + indexes
 │   │   ├── transaction.model.ts  # transactions collection access + indexes
 │   │   └── index.ts              # Model exports + database initializer
+│   ├── scripts/
+│   │   ├── initial-categories.ts # Shared initial category names, descriptions, images
+│   │   ├── seed-categories.ts    # Idempotent initial category seed
+│   │   └── update-category-images.ts # Repeatable imageUrl-only category update
 │   ├── types/
 │   │   ├── common.types.ts       # Timestamps + Better Auth user reference
 │   │   ├── store.types.ts
@@ -62,18 +69,21 @@ greenbasket-server/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
+│   │   ├── order.routes.ts       # Customer order + Store Manager order API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   ├── store.routes.ts       # Store Management API routes
 │   │   └── health.routes.ts      # GET /api/health
 │   ├── utils/
-│   │   └── http-error.ts         # HTTP error + safe MongoDB error mapping
+│   │   ├── http-error.ts         # HTTP error + safe MongoDB error mapping
+│   │   └── mongo-transaction.ts  # Transaction helper with standalone fallback
 │   ├── validations/
 │   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
 │   │   ├── cart.validation.ts     # Cart body, ID, and query validation
 │   │   ├── category.validation.ts # Category request validation
+│   │   ├── order.validation.ts    # Order creation, ID, status, and query validation
 │   │   ├── product.validation.ts  # Product body/query validation
 │   │   └── store.validation.ts    # Store body, ID, and query validation
-│   ├── app.ts                    # Express app, CORS, Better Auth mount, routes
+│   ├── app.ts                    # Express app, CORS, JSON parsing, business routes
 │   └── server.ts                 # Startup, MongoDB connection, shutdown handling
 ├── .env                          # Local secrets (gitignored)
 ├── .gitignore
@@ -89,8 +99,11 @@ greenbasket-server/
 | `npm run typecheck` | Run `tsc --noEmit` |
 | `npm run build` | Compile TypeScript to `dist/` |
 | `npm start` | Run the compiled server from `dist/server.js` |
+| `npm run seed:categories` | Run the idempotent initial grocery category seed (explicit only; never run on server startup) |
+| `npm run update:category-images` | Safely update only the `imageUrl` of the existing initial categories to their royalty-free Unsplash images (repeatable) |
+| `npm run test:order-stock` | Run the order stock decrement/restoration integration tests against the configured DB and auth server |
 
-The server loads `.env` from the `greenbasket-server` directory, validates required variables, connects to MongoDB, initializes the domain collections and indexes, and only then starts listening. The port comes from the optional `PORT` variable, otherwise the port in `BETTER_AUTH_URL`, otherwise `5000`.
+The server loads `.env` from the `greenbasket-server` directory, validates required variables, connects to MongoDB, initializes the domain collections and indexes, and only then starts listening. The HTTP port comes from the optional `PORT` variable (default `5000`). Authentication endpoints are hosted by `greenbasket-client`, not by this server.
 
 ### Health Check
 
@@ -116,6 +129,7 @@ Implemented in `src/config/db.ts` using `MongoClient` from the native `mongodb` 
 - The database name is taken from the path in `MONGODB_URI` (for example `mongodb://host:27017/greenbasket`). If the URI has no database name (common with MongoDB Atlas SRV URIs), the server uses the `greenbasket` database.
 - Connection failures throw a clear error with any URI credentials redacted; `server.ts` logs the failure and exits instead of starting a broken server.
 - `closeDatabaseConnection()` closes the client during `SIGINT`/`SIGTERM` shutdown.
+- Order creation uses `src/utils/mongo-transaction.ts` to run conditional stock decrements, the order insert, and the cart-clearing update inside a MongoDB transaction on replica-set/mongos deployments (including the current Atlas deployment). Eligible order cancellation uses the same helper to update the order and restore stock atomically on transaction-supported deployments. Standalone deployments that do not support transactions fall back to a best-effort compensating sequence.
 - The Better Auth MongoDB adapter shares the same client and database, with `transaction: false` so standalone MongoDB deployments work without replica-set transaction support.
 
 ---
@@ -198,58 +212,113 @@ getTransactionsCollection();
 
 ---
 
-## 4. Better Auth Configuration
+## 4. Authentication Architecture (Migration Complete)
 
-Implemented in `src/lib/auth.ts` with `betterAuth()` and `mongodbAdapter()`.
+### Final Architecture
 
-| Setting | Value |
+`greenbasket-client` (Next.js) is the single Better Auth server. It serves Better Auth at `/api/auth/*` under `CLIENT_URL` (local development: `http://localhost:3000`) using Better Auth 1.7.30 and `@better-auth/mongo-adapter` against the shared MongoDB database, its own server-side `BETTER_AUTH_SECRET`, and the default Better Auth collections (`user`, `session`, `account`, `verification`). Existing users, accounts, and sessions remain valid.
+
+`greenbasket-server` (Express) hosts no authentication endpoints and has no Better Auth server configuration. Protected APIs verify each request through the official Better Auth endpoint on the frontend-hosted auth server:
+
+- No second auth server exists, no custom session token format was introduced, and no public session-verification endpoint was exposed by Express.
+- Verification is implemented in `src/lib/session-verifier.ts`; authentication and role guards live in `src/middlewares/auth.middleware.ts`.
+- The backend does not mount `/api/auth/*`; requests to `/api/auth/*` on the backend return `404`.
+- All authentication features (sign-up, sign-in, Google OAuth, sign-out, session management, and user updates) are handled exclusively by `greenbasket-client`.
+
+### Legacy Backend Better Auth Removal (Complete)
+
+Authentication Migration Step 4 removed the legacy Express Better Auth server implementation:
+
+- Deleted `src/lib/auth.ts` (backend Better Auth configuration, schemas, validators, and hooks).
+- Removed the `/api/auth/*splat` route mount and `toNodeHandler(auth)` imports from `src/app.ts`.
+- Removed the Google OAuth startup import and log from `src/server.ts`.
+- Removed the backend `better-auth` and `@better-auth/mongo-adapter` dependencies from `package.json` and `package-lock.json`.
+- Removed backend environment validation for `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`, and removed those keys from the backend local `.env`.
+- Kept `src/lib/session-verifier.ts`, `requireAuth`, `requireRoles`, `requireAdmin`, trusted user context, role authorization, account activation checks, and all business APIs unchanged.
+
+### Trusted Session Verification Flow
+
+1. A protected request reaches `requireAuth`.
+2. With no `Cookie` header, Express returns `401` without contacting the auth server.
+3. `verifySessionCookie()` sends a server-to-server request to `GET ${AUTH_SERVER_URL}/api/auth/get-session?disableCookieCache=true&disableRefresh=true`. Only the browser's `Cookie` header (plus `Accept: application/json`) is forwarded. The request uses `cache: "no-store"`, `redirect: "error"`, and a 5-second timeout. `disableCookieCache` forces an authoritative database-backed check; `disableRefresh` prevents verification from extending session lifetimes.
+4. Better Auth validates the signed session cookie and session record in MongoDB, returning `{ session, user }` or `null`.
+5. Express validates the response shape, requires `user.id` and `session.userId` to match as 24-character MongoDB ObjectId strings, rejects expired sessions (`expiresAt <= now`), and treats `null` as unauthenticated.
+6. Express reads the authoritative user document directly from the MongoDB `user` collection by `_id`. The role and activation status come from this trusted database record, not from the auth response or request data. The role must be one of `ADMIN`, `STORE_MANAGER`, or `NORMAL_USER`; an unsupported or missing role returns `403`.
+7. Account activation is enforced: `isActive === false` returns `403`; missing users and missing, invalid, or expired sessions return `401`. An unreachable auth server, non-2xx response, invalid JSON, or malformed payload returns a generic `503` with `"Authentication service is temporarily unavailable."` without exposing internals or secrets.
+8. On success, `requireAuth` attaches the trusted context to `response.locals.user` and `response.locals.session = { user }`.
+
+User ID, email, role, and activation status supplied in request bodies, query parameters, or custom headers are never trusted for authentication or authorization. Verification errors are handled through the shared error handler without leaking cookies, tokens, credentials, or auth-server details.
+
+### Middleware Behavior and Role Authorization
+
+`src/middlewares/auth.middleware.ts`:
+
+| Middleware | Behavior |
 | --- | --- |
-| `baseURL` | `BETTER_AUTH_URL` (`http://localhost:5000` for local development) |
-| `basePath` | `/api/auth` |
-| `secret` | `BETTER_AUTH_SECRET` (never exposed to the frontend) |
-| Database adapter | `mongodbAdapter(db, { client, transaction: false })` |
-| Trusted origins | `[CLIENT_URL]` (the frontend origin) |
-| Email and password | Enabled; minimum password length `6` (matches frontend validation), maximum `128` |
-| Google OAuth | Registered only when both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are non-empty |
-| Account activation | Additional Better Auth user boolean `isActive` (default `true`, client input disabled) |
-| Session management | Handled by Better Auth (`get-session`, sign-out, session cookies); deactivated `STORE_MANAGER` accounts are blocked from session creation |
+| `requireAuth` | Calls `verifySessionCookie()` to verify the Better Auth session and re-read the trusted MongoDB user. Returns `401` with `"Authentication is required."` for missing/invalid/expired sessions, `403` for deactivated accounts (with the store-manager-specific message for deactivated `STORE_MANAGER` accounts), and attaches the trusted user to `response.locals`. |
+| `requireRoles(...allowedRoles)` | Runs after `requireAuth`. Allows only trusted users whose database role is in `allowedRoles`; returns `401` if authentication context is missing or `403` with `"Insufficient permissions for this operation."` otherwise. |
+| `requireAdmin` | Runs after `requireAuth`. Allows only trusted users with role `ADMIN`; returns `401` if authentication context is missing or `403` with `"Admin access is required."` for any other role. |
 
-### User Roles
+Role usage:
 
-- Supported roles: `NORMAL_USER` and `STORE_MANAGER`.
+- Public routes (`GET /api/health`, public category/product reads) do not use `requireAuth` and remain accessible without a session.
+- `ADMIN`: Category create/update/delete, Store Management, and Admin Store Manager Management.
+- `STORE_MANAGER`: Product create/update/delete, with assigned-store ownership enforced from the trusted user ID in the database; denied access to Admin, Store, and Cart routes.
+- `NORMAL_USER`: Cart routes only; denied access to product management, Admin, and Store routes.
+- Public registration cannot create `ADMIN` accounts; administrators continue to be provisioned outside public sign-up.
+
+### User Roles and Account Activation
+
+- The frontend-hosted Better Auth server's public registration supports `NORMAL_USER` (default) and `STORE_MANAGER`; server-side verification in this backend also recognizes `ADMIN` accounts provisioned in the database.
 - `NORMAL_USER` is the default when no role is provided at registration (including Google sign-in).
-- `role` is an additional Better Auth `user` field with a server-side Standard Schema validator; any value other than `NORMAL_USER` or `STORE_MANAGER` (including `ADMIN`) is rejected with HTTP `400`.
-- A `databaseHooks.user.create.before` hook re-validates/defaults the role as defense in depth.
-- A `databaseHooks.user.update.before` hook rejects attempts to change `role` through `update-user` after registration.
-- This role list intentionally does not include `ADMIN`; users cannot register as an administrator.
-- Category management endpoints additionally authorize sessions whose stored `user.role` is `ADMIN`. Public registration remains unchanged and no public admin registration endpoint exists; admin accounts are provisioned outside public sign-up (for example, by an operator setting `role: "ADMIN"` on an existing Better Auth `user` document).
-- Product management and Admin Store Manager management endpoints authorize server-side session roles through the shared `requireAuth` / `requireRoles(...)` / `requireAdmin` middleware in `src/middlewares/auth.middleware.ts`. `NORMAL_USER` receives `403`.
-
-### Store Manager Account Activation
-
-- Better Auth's `user.additionalFields` declares `isActive` as a boolean field with `defaultValue: true` and `input: false`. New registrations are active by default, and clients cannot set or clear `isActive` through sign-up or `update-user`.
+- `role` is an additional Better Auth `user` field with a server-side Standard Schema validator on the frontend auth server; any public registration value other than `NORMAL_USER` or `STORE_MANAGER` (including `ADMIN`) is rejected with HTTP `400`.
+- `databaseHooks.user.create.before` re-validates/defaults the role as defense in depth, and `databaseHooks.user.update.before` rejects attempts to change `role` through `update-user` after registration. These hooks live in the frontend-hosted Better Auth configuration.
+- This public role list intentionally does not include `ADMIN`; users cannot register as an administrator.
+- Category, Store, and Admin Store Manager endpoints authorize sessions whose trusted database `user.role` is `ADMIN`. Public registration remains unchanged and no public admin registration endpoint exists; admin accounts are provisioned outside public sign-up (for example, by an operator setting `role: "ADMIN"` on an existing Better Auth `user` document).
+- Product management and Cart endpoints authorize trusted database roles through the shared `requireAuth` / `requireRoles(...)` / `requireAdmin` middleware in `src/middlewares/auth.middleware.ts`.
+- The frontend-hosted Better Auth server's `user.additionalFields` declares `isActive` as a boolean field with `defaultValue: true` and `input: false`. New registrations are active by default, and clients cannot set or clear `isActive` through sign-up or `update-user`.
 - Existing user documents without an `isActive` field are treated as active (`isActive !== false`) for backward compatibility.
-- `databaseHooks.session.create.before` rejects new session creation with `403` when the target user has role `STORE_MANAGER` and `isActive: false`.
-- `requireAuth` checks the current database activation status for authenticated `STORE_MANAGER` sessions and returns `403` with `"This store manager account is deactivated."` if the account is deactivated or missing. This protects all protected APIs using `requireAuth`, including Product and Admin routes.
+- The frontend auth server's `databaseHooks.session.create.before` rejects new session creation with `403` when the target user has role `STORE_MANAGER` and `isActive: false`.
+- `requireAuth` checks current database activation status for every verified user and returns `403` for deactivated accounts; deactivated `STORE_MANAGER` sessions receive `"This store manager account is deactivated."`. This protects all APIs using `requireAuth`, including Category, Product, Store, Admin, and Cart routes.
 - Admin deactivation updates the Better Auth `user` document (`isActive: false`, `updatedAt`) and deletes that manager's Better Auth `session` documents, invalidating existing cookies immediately. Reactivation sets `isActive: true`; the manager must sign in again to obtain a new session.
 - No separate users collection or Better Auth admin plugin was added; the existing Better Auth `user` and `session` collections are reused directly.
 
 ### CORS and Cookies
 
-- CORS allows only `CLIENT_URL` and sets `Access-Control-Allow-Credentials: true`. Requests from other origins receive no CORS allow headers, and Better Auth rejects untrusted origins on state-changing requests.
-- Cookies are configured through `advanced`:
-  - Development (default): `httpOnly: true`, `secure: false`, `sameSite: "lax"`, `path: "/"`.
-  - Production (`NODE_ENV=production`): `httpOnly: true`, `secure: true`, `sameSite: "none"`, `path: "/"`.
-- The Better Auth handler is mounted with `toNodeHandler(auth)` before `express.json()` so Better Auth receives the raw request body, as required by the official Express integration.
+- Express CORS allows only `CLIENT_URL` and sets `Access-Control-Allow-Credentials: true`. Requests from other browser origins receive no CORS allow headers. This configuration is required for credentialed frontend requests to `/api/*`; `credentials: "include"` alone is not sufficient without matching CORS headers.
+- Active Better Auth session cookies are issued by the frontend-hosted auth server at `CLIENT_URL`:
+  - Development (`http://localhost:3000`): Better Auth defaults to `httpOnly: true`, `secure: false`, `sameSite: "lax"`, `path: "/"`.
+  - Production: the frontend-hosted server's production cookie settings apply (`httpOnly: true`, `secure: true`, `sameSite: "none"`, `path: "/"` with `NODE_ENV=production`).
+- Local cross-port behavior: cookies are scoped by host, not port, so a host-only `localhost` cookie set by `http://localhost:3000` is sent by the browser to `http://localhost:5000` when frontend API requests use `credentials: "include"`. `localhost:3000` and `localhost:5000` are also same-site (site ignores port), so the development `SameSite=Lax` cookie is sent on those credentialed cross-origin requests. Express's CORS configuration must still allow the exact frontend origin with credentials, and the browser must actually include the cookie.
+- The backend no longer sets authentication cookies and has no `/api/auth/*` route; the legacy backend Better Auth cookie configuration was removed with `src/lib/auth.ts`.
 
-### Google OAuth (Optional)
+### Remaining Backend Dependency and Limitations
 
-Google login is disabled by default until credentials are configured. To enable it:
+- Protected Express routes depend on the frontend-hosted Better Auth server being running and reachable at `AUTH_SERVER_URL`. Every protected request performs a server-to-server session verification call, adding latency and a runtime dependency on the frontend auth server. Verification deliberately avoids caching so revoked/expired sessions and role/activation changes take effect immediately; the 5-second timeout returns a safe `503` on auth-server failure. Public routes such as `/api/health` remain available even if the auth server is unavailable.
+- In production, `AUTH_SERVER_URL` must point to a trusted auth-server endpoint (prefer HTTPS or a private internal network). Cross-site or cross-subdomain deployments need a deliberate cookie strategy: host-only cookies from `app.example.com` are not sent to `api.example.com`, so deployment should use a same-origin reverse proxy or correctly configured shared domain HTTPS cookies (`SameSite=None; Secure`) in a later deployment step.
+- Frontend callers must send credentialed requests (`credentials: "include"`) to the backend API and use the configured `CLIENT_URL` origin; otherwise the browser will not send the session cookie and protected routes return `401`.
+- Role and `isActive` values are read directly from MongoDB during verification; operational changes should use the existing Admin APIs or frontend Better Auth hooks rather than ad-hoc database edits.
+- Orders and Transactions collections/models exist; the Order API is implemented in §12, while Transactions APIs/collection writes remain outside the completed steps and were not modified.
+- The backend no longer requires Better Auth auth-server secrets or Google OAuth credentials; `greenbasket-client` remains responsible for its own `.env` and Better Auth/OAuth configuration.
 
-1. Create a Google OAuth Web client and add the authorized redirect URI:
-   `http://localhost:5000/api/auth/callback/google` (replace with the production `BETTER_AUTH_URL` when deployed).
-2. Set both `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env`.
-3. Restart the backend. Setting only one of the two variables keeps Google disabled and logs a warning.
+### Step 4 Verification Summary
+
+- `npm run typecheck` passed; clean `npm run build` passed.
+- 79 runtime verification checks passed against temporary backend test instances and temporary test records:
+  - frontend-hosted Better Auth login/session verification worked;
+  - missing session → `401`; invalid, expired, and wrong-role sessions → `401`/`403`;
+  - valid `NORMAL_USER`, `STORE_MANAGER`, and temporary `ADMIN` sessions worked; cross-role access was denied;
+  - deactivated `STORE_MANAGER` and `NORMAL_USER` accounts were rejected with `403`; deactivated-manager session revocation returned `401` and sign-in was rejected with `403`;
+  - unreachable auth server returned a safe `503` without exposing cookies, secrets, or upstream details;
+  - public health/category/product APIs and protected category/product/store/admin-store-manager/cart APIs worked, including Store Manager assigned-store restrictions;
+  - legacy backend `GET /api/auth/ok`, `GET /api/auth/get-session`, and `POST /api/auth/sign-in/email` returned `404`;
+  - CORS preflight/actual responses preserved allowed-origin + credentials behavior and rejected untrusted origins;
+  - all temporary records were removed and existing MongoDB collections/documents were unchanged.
+- Existing admin credentials were not used; a temporary test `ADMIN` account was provisioned and removed. ESLint is not configured in `greenbasket-server`.
+
+### Google OAuth
+
+Google OAuth is configured and handled exclusively by the frontend-hosted Better Auth server in `greenbasket-client`. The backend has no Google OAuth client configuration, environment variables, or callback route.
 
 ---
 
@@ -260,33 +329,23 @@ The backend reads its configuration from the existing `greenbasket-server/.env` 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `MONGODB_URI` | Yes | MongoDB connection string (`mongodb://` or `mongodb+srv://`). May include credentials; never hardcode it. |
-| `BETTER_AUTH_SECRET` | Yes | Random secret of at least 32 characters used by Better Auth for signing/encryption. Backend-only. |
-| `BETTER_AUTH_URL` | Yes | Public base URL of this backend, e.g. `http://localhost:5000`. |
-| `CLIENT_URL` | Yes | Frontend origin allowed by CORS and Better Auth trusted origins, e.g. `http://localhost:3000`. |
-| `GOOGLE_CLIENT_ID` | No | Google OAuth client ID; Google login is enabled only when both Google variables are set. |
-| `GOOGLE_CLIENT_SECRET` | No | Google OAuth client secret; backend-only. |
-| `PORT` | No | Overrides the HTTP port; by default the port is taken from `BETTER_AUTH_URL` (fallback `5000`). |
-| `NODE_ENV` | No | Set to `production` to enable secure production cookies. Defaults to `development`. |
+| `CLIENT_URL` | Yes | Frontend origin allowed by CORS, e.g. `http://localhost:3000`; also the default auth-server URL when `AUTH_SERVER_URL` is unset. |
+| `AUTH_SERVER_URL` | No | Base URL of the frontend-hosted Better Auth server used for trusted server-to-server session verification. Defaults to `CLIENT_URL`; must be a trusted `http(s)` URL (for example `http://localhost:3000` locally or an internal service URL in production). |
+| `PORT` | No | HTTP port for this backend; defaults to `5000`. |
 
-Frontend configuration (not stored in this backend) must point its Better Auth client at the same backend URL via `NEXT_PUBLIC_AUTH_BASE_URL=http://localhost:5000`.
+Removed from the backend environment in Step 4 (names only, no longer read or required by `greenbasket-server`): `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`; legacy `NODE_ENV` cookie-mode handling in `src/config/env.ts` was also removed. `greenbasket-client/.env` was not modified and the frontend remains responsible for its Better Auth secrets and OAuth variables.
+
+Frontend configuration (stored in `greenbasket-client`, not in this backend) hosts the Better Auth server at `CLIENT_URL` and its auth client uses `NEXT_PUBLIC_AUTH_BASE_URL` pointing to that frontend origin (for example `http://localhost:3000`), while `NEXT_PUBLIC_API_URL` points to this backend API (for example `http://localhost:5000/api`). Frontend API requests must include credentials so the session cookie is sent to the backend.
 
 ---
 
-## 6. Authentication Endpoint
+## 6. Authentication Endpoints (Frontend-Hosted)
 
-Better Auth is mounted on the Express app at:
+The single Better Auth server is hosted by `greenbasket-client` (Next.js) at `/api/auth/*` on `CLIENT_URL` (local development: `http://localhost:3000`). The frontend Better Auth client (`NEXT_PUBLIC_AUTH_BASE_URL=http://localhost:3000` locally) uses those standard routes.
 
-```text
-/api/auth/*
-```
+`greenbasket-server` does not mount or expose any `/api/auth/*` endpoint; requests to `/api/auth/*` on the backend are no longer matched by any route and return `404`. Express does not expose a new session-verification endpoint; `requireAuth` only consumes the standard Better Auth `GET ${AUTH_SERVER_URL}/api/auth/get-session` endpoint as a server-to-server client.
 
-Express 5 route:
-
-```ts
-app.all("/api/auth/*splat", toNodeHandler(auth));
-```
-
-All authentication features are exposed by Better Auth's built-in handler; no custom authentication endpoints were added. The frontend Better Auth client (`baseURL = http://localhost:5000`) uses these standard routes:
+Standard Better Auth routes available on the frontend-hosted auth server include:
 
 | Method and Path | Purpose |
 | --- | --- |
@@ -294,7 +353,7 @@ All authentication features are exposed by Better Auth's built-in handler; no cu
 | `POST /api/auth/sign-in/email` | Email/password login and session cookie creation |
 | `POST /api/auth/sign-in/social` | Social sign-in start (for example `{ "provider": "google", "callbackURL": "/" }`) |
 | `GET /api/auth/callback/google` | Google OAuth callback (only functional when Google credentials are configured) |
-| `GET /api/auth/get-session` | Returns the current session and user (including `role` and `isActive`), or `null` |
+| `GET /api/auth/get-session` | Returns the current session and user (including `role` and `isActive`), or `null`; used by Express for trusted server-to-server verification with `disableCookieCache=true&disableRefresh=true` |
 | `POST /api/auth/sign-out` | Ends the current session and clears the session cookie |
 | `POST /api/auth/update-user` | Updates allowed profile fields (`role` and `isActive` cannot be changed) |
 | `GET /api/auth/ok` | Better Auth health/readiness check |
@@ -318,7 +377,7 @@ Origin: http://localhost:3000
 }
 ```
 
-Browser requests must include credentials (`credentials: "include"`, already configured in the frontend auth client) so the Better Auth session cookie is stored and sent.
+Browser requests must include credentials (`credentials: "include"`, already configured in the frontend auth client) so the Better Auth session cookie is stored and sent to both the frontend-hosted auth server and the backend API. Express CORS allows only `CLIENT_URL` with `Access-Control-Allow-Credentials: true`.
 
 ---
 
@@ -330,10 +389,10 @@ Category endpoints are implemented in `src/routes/category.routes.ts` and `src/c
 
 | Guard | Behavior |
 | --- | --- |
-| `requireAuth` (`src/middlewares/auth.middleware.ts`) | Resolves the Better Auth session from request cookies with `auth.api.getSession()` and `fromNodeHeaders(request.headers)`. Returns `401` with `{ "status": "error", "message": "Authentication is required." }` when no valid session exists. For `STORE_MANAGER` sessions, it also checks the current `isActive` value in MongoDB and returns `403` with `{ "status": "error", "message": "This store manager account is deactivated." }` when deactivated. |
-| `requireAdmin` (`src/middlewares/auth.middleware.ts`) | Runs after `requireAuth` and checks that the server-side session user has `role === "ADMIN"`. Returns `401` if authentication did not run, or `403` with `{ "status": "error", "message": "Admin access is required." }` for any non-admin role. |
+| `requireAuth` (`src/middlewares/auth.middleware.ts`) | Verifies the request's Better Auth session through the frontend-hosted auth server using `verifySessionCookie()` (server-to-server `GET /api/auth/get-session?disableCookieCache=true&disableRefresh=true` with cookie forwarding), then re-reads the authoritative user, role, and activation status from MongoDB. Returns `401` with `{ "status": "error", "message": "Authentication is required." }` when no valid session exists, `403` for deactivated accounts (including `"This store manager account is deactivated."` for deactivated `STORE_MANAGER` accounts), and attaches the trusted user to `response.locals.user`. |
+| `requireAdmin` (`src/middlewares/auth.middleware.ts`) | Runs after `requireAuth` and checks that the trusted server-side user has `role === "ADMIN"`. Returns `401` if authentication did not run, or `403` with `{ "status": "error", "message": "Admin access is required." }` for any non-admin role. |
 
-- Role values supplied in the request body or request headers are never used for authorization.
+- Role values supplied in the request body, query parameters, or request headers are never used for authorization; only the trusted database role associated with the verified session is used.
 - The public routes do not require a session.
 - Better Auth configuration and registration behavior are unchanged. `ADMIN` is not available through public registration.
 
@@ -401,7 +460,63 @@ Error responses use the shared error envelope `{ "status": "error", "message": "
 | `500` | Unexpected database/server error; returns the generic `"Internal server error."` message without exposing database details |
 
 - Category API tests cover public reads, admin create/update/delete, duplicate names, invalid ObjectIds, unauthenticated and non-admin requests, role spoofing attempts, and deletion of a category referenced by a product.
-- No seed data or Product APIs were added in this step; the product reference used for verification was a temporary test document removed after testing.
+
+### Initial Grocery Categories Seed
+
+The initial categories are seeded by `src/scripts/seed-categories.ts` and run explicitly with:
+
+```bash
+npm run seed:categories
+```
+
+- The script connects to the existing database through `src/config/db.ts` using `MONGODB_URI` from the backend `.env`. It never prints MongoDB credentials.
+- It uses the existing `categories` collection, `getCategoriesCollection()` getter, and `Category` document shape (`categoryName`, `description`, `imageUrl`, `createdAt`, `updatedAt`). No schema, index, model, or API behavior is changed.
+- Each initial category is checked by `categoryName` using the same case-insensitive collation match as the Category API's duplicate check. Existing categories are skipped and left untouched, so running the script repeatedly never creates duplicates.
+- The seed is never invoked automatically by `npm run dev`, `npm start`, or server startup.
+- The script inserts only missing categories and never creates products, stores, users, orders, or other collections.
+- Initial category names:
+  - Fruits
+  - Vegetables
+  - Dairy & Eggs
+  - Meat & Fish
+  - Bakery
+  - Beverages
+  - Snacks
+  - Rice, Grains & Pulses
+  - Cooking Essentials
+  - Household Essentials
+
+Both `GET /api/categories` (used by the public catalog and the Store Manager Add Product category selector) and the admin Category API read these records from the same `categories` collection. Running the script on an empty categories collection inserts 10 categories; running it again inserts 0 and skips all 10.
+
+### Category Image Updates
+
+The shared definitions in `src/scripts/initial-categories.ts` use distinct, relevant, royalty-free images from Unsplash as direct `images.unsplash.com` URLs (800×600, cropped and formatted by Unsplash). Existing category documents can be updated explicitly with:
+
+```bash
+npm run update:category-images
+```
+
+`src/scripts/update-category-images.ts` is safe to run repeatedly:
+
+- It matches the 10 existing categories case-insensitively by `categoryName` and never inserts, deletes, or recreates documents.
+- It updates only the `imageUrl` field with `$set` when the URL differs from the configured Unsplash URL. Category `_id`, `categoryName`, `description`, `createdAt`, and `updatedAt` are not changed.
+- Categories already using the configured URL are skipped. Missing categories are reported and cause a non-zero exit code rather than creating new records.
+- It touches only the `categories` collection and never modifies products, stores, users, orders, or other collections.
+
+| Category | Image subject (Unsplash direct URL base) |
+| --- | --- |
+| Fruits | Assorted fresh fruits — `https://images.unsplash.com/photo-1610832958506-aa56368176cf` |
+| Vegetables | Assorted fresh vegetables — `https://images.unsplash.com/photo-1597362925123-77861d3fbac7` |
+| Dairy & Eggs | Milk, cheese, and eggs — `https://images.unsplash.com/photo-1628088062854-d1870b4553da` |
+| Meat & Fish | Fresh meat platter — `https://images.unsplash.com/photo-1607623814075-e51df1bdc82f` |
+| Bakery | Artisan bread loaves — `https://images.unsplash.com/photo-1509440159596-0249088772ff` |
+| Beverages | Fresh orange juice — `https://images.unsplash.com/photo-1600271886742-f049cd451bba` |
+| Snacks | Crispy snack chips — `https://images.unsplash.com/photo-1599490659213-e2b9527bd087` |
+| Rice, Grains & Pulses | Rice grains — `https://images.unsplash.com/photo-1586201375761-83865001e31c` |
+| Cooking Essentials | Spices and cooking ingredients — `https://images.unsplash.com/photo-1596040033229-a9821ebd058d` |
+| Household Essentials | Cleaning spray and gloves — `https://images.unsplash.com/photo-1563453392212-326f5e854473` |
+
+Each configured URL is the base above with `?auto=format&fit=crop&w=800&h=600&q=80` appended. All 10 URLs were verified to return HTTP `200` with an `image/*` content type. The frontend home category cards render each `imageUrl` through `next/image` (`unoptimized`).
 
 ---
 
@@ -421,9 +536,9 @@ Product endpoints are implemented in `src/routes/product.routes.ts` and `src/con
 
 Protected routes run `requireAuth` followed by `requireRoles("ADMIN", "STORE_MANAGER")`:
 
-- `requireAuth` resolves the Better Auth session from request cookies server-side and returns `401` when no valid session exists.
-- For `STORE_MANAGER` sessions, `requireAuth` also checks the current `isActive` value in MongoDB and returns `403` when the account is deactivated. Deactivated managers also cannot create new sessions, and their existing sessions are revoked on deactivation.
-- `requireRoles` checks the server-side session user's `role`. Any role other than `ADMIN` or `STORE_MANAGER` (including `NORMAL_USER`) receives `403` with `"Insufficient permissions for this operation."`.
+- `requireAuth` verifies the Better Auth session through the frontend-hosted auth server and returns `401` when no valid session exists.
+- `requireAuth` then reads the current user document from MongoDB; any deactivated account (`isActive === false`) receives `403`. For `STORE_MANAGER` accounts the message is `"This store manager account is deactivated."`. Deactivated managers also cannot create new sessions, and their existing sessions are revoked on deactivation.
+- `requireRoles` checks the trusted database user's `role`. Any role other than `ADMIN` or `STORE_MANAGER` (including `NORMAL_USER`) receives `403` with `"Insufficient permissions for this operation."`.
 - Role values and ownership identifiers supplied in request bodies, headers, or query strings are never trusted for authorization.
 
 ### Role-Based Rules
@@ -436,7 +551,7 @@ Protected routes run `requireAuth` followed by `requireRoles("ADMIN", "STORE_MAN
 
 #### `STORE_MANAGER`
 
-- The assigned store is resolved on the server from the authenticated session user's ID (`session.user.id`) by querying `stores` for `{ storeManagerId: <authenticated user ObjectId> }`. Ownership is never taken from the request.
+- The assigned store is resolved on the server from the trusted authenticated user's ID (`response.locals.user.id`) by querying `stores` for `{ storeManagerId: <authenticated user ObjectId> }`. Ownership is never taken from the request.
 - If no store is assigned to the manager account, product creation, update, and delete return `403` with `"No store is assigned to this store manager account."`.
 - `POST /api/products`: `storeId` and `storeManagerId` are derived from the assigned store. `storeId` may be omitted; if supplied it must equal the assigned store's `_id` or the request returns `403`. A client-supplied `storeManagerId` is rejected with `400`.
 - `PATCH /api/products/:id` and `DELETE /api/products/:id`: only products whose `storeId` equals the manager's assigned store are allowed. Attempting to modify or delete another store's product returns `403`. Supplying a different `storeId` in a `PATCH` returns `403`, and ownership fields such as `storeManagerId` cannot be changed.
@@ -564,7 +679,7 @@ All three routes run `requireAuth` followed by `requireAdmin`:
 
 - Unauthenticated requests return `401` with `"Authentication is required."`.
 - Non-admin sessions (`NORMAL_USER`, active `STORE_MANAGER`, or any role other than `ADMIN`) return `403` with `"Admin access is required."`.
-- Roles supplied in request bodies, headers, or query parameters are never used for authorization; only the server-side Better Auth session user's `role` is checked.
+- Roles supplied in request bodies, headers, or query parameters are never used for authorization; only the trusted database user's `role` associated with the verified session is checked.
 
 ### Listing Store Managers
 
@@ -649,8 +764,8 @@ Example response:
 
 - Deactivation revokes all existing sessions, so old cookies receive `401` on protected routes.
 - The Better Auth `databaseHooks.session.create.before` hook rejects new session creation for deactivated store managers with `403` and `"This store manager account has been deactivated. Contact an administrator."`.
-- `requireAuth` performs a fresh database activation check for `STORE_MANAGER` sessions, so even a stale session row (for example if session revocation were bypassed) receives `403` with `"This store manager account is deactivated."` from protected routes.
-- Deactivation affects only `STORE_MANAGER` accounts and does not affect public endpoints or other roles.
+- `requireAuth` performs a fresh database activation check for every verified session, so even a stale session row (for example if session revocation were bypassed) receives `403` with `"This store manager account is deactivated."` for deactivated store managers from protected routes.
+- The Admin deactivation API affects only `STORE_MANAGER` accounts and does not affect public endpoints or other roles.
 - After reactivation (`isActive: true`), the manager can sign in again and access protected Product APIs normally.
 
 ### Error Responses
@@ -665,11 +780,11 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 | `404` | Valid user ObjectId that does not match an existing Better Auth `user` document |
 | `500` | Unexpected server/database error; returns the generic `"Internal server error."` message without exposing stack traces, MongoDB internals, or credentials |
 
-### Better Auth Configuration Changes
+### Better Auth Configuration Notes
 
-- Added `isActive` to `user.additionalFields` in `src/lib/auth.ts` (`type: "boolean"`, `required: false`, `defaultValue: true`, `input: false`). This is additive; existing role behavior and public registration roles are unchanged.
-- Added `databaseHooks.session.create.before` in `src/lib/auth.ts` to reject session creation for deactivated `STORE_MANAGER` accounts while leaving all other sign-ins unchanged.
-- Updated `requireAuth` in `src/middlewares/auth.middleware.ts` to check the current activation status for `STORE_MANAGER` sessions. Existing `requireRoles` and `requireAdmin` behavior and all existing Category, Product, and Authentication APIs remain intact.
+- `isActive` is configured in the frontend-hosted Better Auth server's `user.additionalFields` (`type: "boolean"`, `required: false`, `defaultValue: true`, `input: false`). This is additive; existing role behavior and public registration roles are unchanged.
+- The frontend-hosted Better Auth server's `databaseHooks.session.create.before` rejects session creation for deactivated `STORE_MANAGER` accounts while leaving all other sign-ins unchanged.
+- `requireAuth` in `src/middlewares/auth.middleware.ts` checks the current activation status for verified sessions. In Authentication Migration Step 3 it was updated to verify sessions through the frontend-hosted Better Auth server while preserving the activation rules; Step 4 removed the legacy backend Better Auth server while keeping the verifier, guards, and all existing Category, Product, Admin Store Manager, Store, and Cart APIs intact.
 
 ---
 
@@ -691,7 +806,7 @@ Every Store route runs `requireAuth` followed by `requireAdmin`:
 
 - Unauthenticated requests return `401` with `{ "status": "error", "message": "Authentication is required." }`.
 - Authenticated non-admin sessions (`NORMAL_USER`, `STORE_MANAGER`, or other non-admin roles) return `403` with `{ "status": "error", "message": "Admin access is required." }`.
-- Roles, manager IDs, and ownership data supplied in request bodies, headers, or query parameters are never trusted for authorization. Admin access comes only from the server-side Better Auth session; the assigned manager comes only from the validated `storeManagerId`.
+- Roles, manager IDs, and ownership data supplied in request bodies, headers, or query parameters are never trusted for authorization. Admin access comes only from the trusted database user associated with the verified Better Auth session; the assigned manager comes only from the validated `storeManagerId`.
 - Deactivated `STORE_MANAGER` accounts remain blocked by the existing authentication/activation rules.
 
 ### Store Response Shape
@@ -829,7 +944,7 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 
 ## 11. Cart Management API
 
-Cart endpoints are implemented in `src/routes/cart.routes.ts` and `src/controllers/cart.controller.ts`, with body, ID, and query validation in `src/validations/cart.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Cart` type, `getCartsCollection()`, `getProductsCollection()`, `getStoresCollection()`, `requireAuth`, `requireRoles`, `HttpError`, and `mapMongoError`. No duplicate models, collections, fields, indexes, seed data, or dependencies were added. Checkout, order creation, payment, and delivery flows are not part of this API.
+Cart endpoints are implemented in `src/routes/cart.routes.ts` and `src/controllers/cart.controller.ts`, with body, ID, and query validation in `src/validations/cart.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Cart` type, `getCartsCollection()`, `getProductsCollection()`, `getStoresCollection()`, `requireAuth`, `requireRoles`, `HttpError`, and `mapMongoError`. No duplicate models, collections, fields, indexes, seed data, or dependencies were added. Checkout, order creation, payment, and delivery flows are not part of the Cart API itself; order placement from the cart is provided by the Order Management API in §12.
 
 ### Endpoints and Access
 
@@ -843,8 +958,8 @@ Cart endpoints are implemented in `src/routes/cart.routes.ts` and `src/controlle
 Every Cart route runs `requireAuth` followed by `requireRoles("NORMAL_USER")`:
 
 - Unauthenticated requests return `401` with `{ "status": "error", "message": "Authentication is required." }`.
-- Authenticated sessions whose server-side role is not `NORMAL_USER` (including `ADMIN` and `STORE_MANAGER`) return `403` with `{ "status": "error", "message": "Insufficient permissions for this operation." }`.
-- The customer ID is derived only from the authenticated Better Auth session (`session.user.id`) as a MongoDB `ObjectId`. `customerId` is never accepted from request bodies, query parameters, or headers.
+- Authenticated sessions whose trusted database role is not `NORMAL_USER` (including `ADMIN` and `STORE_MANAGER`) return `403` with `{ "status": "error", "message": "Insufficient permissions for this operation." }`.
+- The customer ID is derived only from the trusted authenticated user (`response.locals.user.id`, verified from the Better Auth session and MongoDB user) as a MongoDB `ObjectId`. `customerId` is never accepted from request bodies, query parameters, or headers.
 - Every cart read/write query is scoped by the authenticated customer's `customerId`, so a customer can only view or modify their own cart and receives `404` when trying to update or remove an item that is not in their own cart.
 - All request bodies and query parameters are strictly validated. Unexpected fields such as `customerId`, `unitPrice`, `price`, `subtotal`, or `productName` are rejected with `400` and are never persisted.
 - Any query parameter on a Cart endpoint returns `400`; unknown query parameters and `customerId` spoofing attempts are never used to resolve the cart.
@@ -958,7 +1073,243 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 ### Notes
 
 - Cart operations use the existing `carts` collection, its unique `customerId` index, and existing `Product`/`Store` references. No new collection, field, or index was added.
-- Customer isolation is enforced by scoping every query to the session-derived `customerId`; another customer's cart cannot be read or modified through any Cart endpoint.
-- Existing Auth, Category, Product, Admin Store Manager, and Store Management APIs are unchanged and remain functional.
-- Checkout, order creation/management, payments, and delivery information are intentionally out of scope and were not implemented.
+- Customer isolation is enforced by scoping every query to the trusted-user-derived `customerId`; another customer's cart cannot be read or modified through any Cart endpoint.
+- Existing Category, Product, Admin Store Manager, Store Management, and Cart APIs are unchanged and remain functional.
+- Order creation, Store Manager order management, and status updates are implemented separately in §12; the Cart API itself does not place orders.
 - No seed or fake cart records were added; verification data was created temporarily and removed after tests.
+
+---
+
+## 12. Order Management API
+
+Order endpoints are implemented in `src/routes/order.routes.ts` and `src/controllers/order.controller.ts`, with request, ID, status, and pagination validation in `src/validations/order.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Order`/`OrderItem`/`OrderDocument` types, `getOrdersCollection()`, `getCartsCollection()`, `getProductsCollection()`, `getStoresCollection()`, `ORDER_STATUSES`, `PAYMENT_METHODS`, `requireAuth`, `requireRoles`, `HttpError`, `mapMongoError`, and the existing pagination/error conventions. No duplicate models, collections, fields, indexes, seed data, or dependencies were added. Customer/admin order history endpoints, payment gateway callbacks, refunds, and delivery tracking are outside this step.
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `POST /api/orders` | `NORMAL_USER` session | `201` create an order from the authenticated customer's cart |
+| `GET /api/store-manager/orders` | `STORE_MANAGER` session | `200` paginated orders for the manager's assigned store, newest first |
+| `GET /api/store-manager/orders/:id` | `STORE_MANAGER` session | `200` complete details for an order belonging to the manager's assigned store |
+| `PATCH /api/store-manager/orders/:id/status` | `STORE_MANAGER` session | `200` update the order status through an allowed transition |
+
+Authentication and role enforcement:
+
+- Every Order route runs `requireAuth` followed by the required role guard.
+- Missing, invalid, or expired sessions return `401` with `{ "status": "error", "message": "Authentication is required." }`.
+- Authenticated accounts with the wrong role return `403` with `{ "status": "error", "message": "Insufficient permissions for this operation." }`. `STORE_MANAGER` and `ADMIN` cannot call `POST /api/orders`; `NORMAL_USER` and `ADMIN` cannot call the Store Manager order routes.
+- The customer ID for order creation is derived only from the trusted authenticated user (`response.locals.user.id`, verified from the Better Auth session and MongoDB user). `customerId` is never accepted from request data.
+- Store Manager routes resolve the assigned store server-side from `stores` using the authenticated manager's `storeManagerId` (lower `_id` first, matching the Product API pattern). A manager with no assigned store receives `403` with `"No store is assigned to this store manager account."`.
+- Store Manager list/detail/status operations are scoped by the resolved assigned `storeId`; a client-supplied `storeId` is never accepted as authorization. Cross-store detail or status requests return `403`. `storeManagerId` and `storeId` stored on an order are captured from the trusted store/product data at creation time.
+
+### Creating an Order from the Cart
+
+`POST /api/orders`
+
+Request body:
+
+| Field | Type | Required | Validation and Behavior |
+| --- | --- | --- | --- |
+| `deliveryInfo` | object | Yes | Must be a JSON object containing only the fields below |
+| `deliveryInfo.customerName` | string | Yes | Trimmed non-empty string, at most 150 characters |
+| `deliveryInfo.contactNumber` | string | Yes | Trimmed 5-30 characters matching digits, spaces, `+`, `-`, parentheses, or dots (the same phone pattern used by Store validation) |
+| `deliveryInfo.address` | string | Yes | Trimmed non-empty string, at most 500 characters |
+| `paymentMethod` | string | Yes | Exactly `CASH_ON_DELIVERY` or `ONLINE_PAYMENT` from `PAYMENT_METHODS` |
+
+Example request:
+
+```json
+{
+  "deliveryInfo": {
+    "customerName": "Ayesha Rahman",
+    "contactNumber": "+880 1712-345678",
+    "address": "House 10, Road 5, Dhanmondi, Dhaka"
+  },
+  "paymentMethod": "CASH_ON_DELIVERY"
+}
+```
+
+- Only `deliveryInfo` and `paymentMethod` are accepted. Unexpected top-level or `deliveryInfo` fields — including client-supplied items, `storeId`, `customerId`, `storeManagerId`, prices, `discount`, `deliveryCharge`, `subtotal`, `totalPayable`, `paymentStatus`, or `orderStatus` — return `400` and are never persisted.
+- Any query parameter on `POST /api/orders` returns `400`.
+- An authenticated customer with no cart document or an empty cart receives `400` with `"Cart is empty."`.
+- Cart items are read from the existing `carts` document for the authenticated `customerId`. Each cart item's current product and store are re-read from MongoDB; client or stale cart totals are never trusted.
+
+Creation flow:
+
+1. Validate the authenticated customer, request body, and absence of query parameters.
+2. Load the customer's cart. Reject an empty or missing cart (`400`). Combine duplicate stored product references if present and require positive safe-integer quantities.
+3. Load all referenced `products` and their `stores`.
+4. Validate every product: missing product returns `404` (`"Product not found."`); missing or inactive store (`isActive !== true`) returns `404` (`"Product is not available because its store is inactive."`).
+5. Validate that every item belongs to one store. A mixed-store cart returns `409` (`"Cart contains products from multiple stores. An order can only contain products from one store."`).
+6. Validate current stock: out-of-stock returns `409` (`"Product is out of stock."`); requested quantity above stock returns `409` (`"Insufficient stock for \"<product name>\". Only <n> unit(s) available."`).
+7. Validate current effective product pricing: `discountedPrice` when present, otherwise `regularPrice`, must be a finite positive number.
+8. Snapshot each ordered product into the order's `items` array and calculate totals server-side.
+9. Conditionally decrement each ordered product's `stockQuantity` by its ordered quantity (`stockQuantity >= quantity` guard with an atomic `$inc`), generate a unique order number, insert the `orders` document, and clear the cart. These writes run in one MongoDB transaction on replica-set/mongos deployments; see Transaction and Consistency below.
+10. Return `201` with the created order. The stored cart document is retained with `items: []` and an updated `updatedAt`, consistent with removing the last cart item through the Cart API.
+
+Stock behavior during creation:
+
+- Each ordered product's stock is reduced with a conditional atomic update that only matches while current `stockQuantity` is at least the ordered quantity. The update also sets the product's `updatedAt`.
+- Because validation, conditional stock decrement, order insertion, and cart clearing are in the same transaction on supported deployments, a failure at any point leaves stock, orders, and the cart unchanged. A concurrent order for the same product can cause a transaction retry/revalidation or a `409` insufficient-stock response; stock cannot be reduced below zero.
+- On standalone deployments without transactions, the fallback tracks successful decrements and restores them on failure while removing any inserted order, with no cart clearing on failure.
+
+Order fields set by creation:
+
+- `orderNumber`: unique `GB-YYYYMMDD-XXXXXXXX` value (UTC date plus 4 random bytes as uppercase hexadecimal), protected by the existing unique index with retry attempts on collision.
+- `customerId`: trusted authenticated customer's Better Auth `user` ObjectId.
+- `storeId`: the single store shared by all ordered products.
+- `storeManagerId`: the assigned manager reference from that store document at creation time.
+- `items`: immutable snapshots of `productId`, `name`, `imageUrl`, `price` (effective unit price), `unit`, and `quantity`. Later product edits do not change these snapshots.
+- `subtotal`: sum of `price * quantity` for all items, rounded to two decimal places.
+- `discount`: `0` in this step. Product-level discounts are already reflected in each item's effective `price` and therefore in `subtotal`; there is no coupon or order-level discount system here, so no separate amount is invented.
+- `deliveryCharge`: `0` in this step because no delivery-fee rule or configuration exists in the current project.
+- `totalPayable`: `subtotal - discount + deliveryCharge`, rounded to two decimal places (currently equal to `subtotal`).
+- `deliveryInfo`: validated customer name, contact number, and address from the request.
+- `paymentMethod`: validated `CASH_ON_DELIVERY` or `ONLINE_PAYMENT`.
+- `paymentStatus`: always initially `PENDING`.
+- `orderStatus`: always initially `PENDING`.
+- `createdAt` / `updatedAt`: same creation timestamp initially.
+
+Order response shape (used by creation, Store Manager list, detail, and status update):
+
+```json
+{
+  "status": "success",
+  "message": "Order created successfully.",
+  "data": {
+    "_id": "66b1f2c3d4e5f6a7b8c9d0e1",
+    "orderNumber": "GB-20261219-A1B2C3D4",
+    "customerId": "66b1f2c3d4e5f6a7b8c9d0e2",
+    "storeId": "66b1f2c3d4e5f6a7b8c9d0e3",
+    "storeManagerId": "66b1f2c3d4e5f6a7b8c9d0e4",
+    "items": [
+      {
+        "productId": "66b1f2c3d4e5f6a7b8c9d0e5",
+        "name": "Organic Apples",
+        "imageUrl": "https://example.com/products/apples.jpg",
+        "price": 80,
+        "unit": "kg",
+        "quantity": 2
+      }
+    ],
+    "subtotal": 160,
+    "discount": 0,
+    "deliveryCharge": 0,
+    "totalPayable": 160,
+    "deliveryInfo": {
+      "customerName": "Ayesha Rahman",
+      "contactNumber": "+880 1712-345678",
+      "address": "House 10, Road 5, Dhanmondi, Dhaka"
+    },
+    "paymentMethod": "CASH_ON_DELIVERY",
+    "paymentStatus": "PENDING",
+    "orderStatus": "PENDING",
+    "createdAt": "2026-12-19T09:00:00.000Z",
+    "updatedAt": "2026-12-19T09:00:00.000Z"
+  }
+}
+```
+
+- ObjectIds are returned as 24-character hexadecimal strings.
+- Creation returns `message: "Order created successfully."`; list returns `{ status, pagination, data }`; detail returns `{ status, data }`; status update returns `message: "Order status updated successfully."`.
+- Response data contains only order/store/customer reference IDs, item snapshots, totals, delivery information, payment/order statuses, and timestamps. It does not expose auth session data, account secrets, or unrelated customer profile fields.
+
+### Listing Store Manager Orders
+
+`GET /api/store-manager/orders`
+
+- Resolves the authenticated `STORE_MANAGER`'s assigned store from trusted database data. Only orders with `storeId` equal to that store are queried; another store's orders are never returned.
+- Supports only `page` and `limit` query parameters, using the existing pagination conventions:
+  - `page`: optional positive integer, default `1`.
+  - `limit`: optional positive integer from `1` to `100`, default `10`.
+- Unexpected query parameters (including `storeId`, status filters, or duplicates/arrays) return `400`.
+- Results are sorted newest first: `createdAt` descending, then `_id` ascending as a deterministic tie-breaker.
+- Pagination metadata shape: `{ "total": 4, "page": 1, "limit": 10, "totalPages": 1 }` (`totalPages` is `0` when `total` is `0`).
+- Every item in `data` uses the complete order response shape above, including customer delivery info, item snapshots, totals, payment method/status, and order status.
+- Success: `200` with `{ "status": "success", "pagination": { ... }, "data": [ { ...order } ] }`.
+- An unassigned manager receives `403` with `"No store is assigned to this store manager account."`.
+
+### Viewing a Store Manager Order Detail
+
+`GET /api/store-manager/orders/:id`
+
+- `:id` must be a valid 24-character hexadecimal MongoDB ObjectId; malformed IDs return `400` with `"Invalid order ID. Expected a 24-character hexadecimal MongoDB ObjectId."`.
+- Query parameters are rejected with `400`.
+- Resolves the assigned store before ownership checks. A missing order returns `404` with `"Order not found."`; an order belonging to another store returns `403` with `"You do not have permission to access orders for another store."`.
+- Success: `200` with the complete order response shape in `data`. Historical item prices remain the creation-time snapshots even if the product is later edited.
+
+### Updating Order Status
+
+`PATCH /api/store-manager/orders/:id/status`
+
+Request body:
+
+```json
+{
+  "orderStatus": "CONFIRMED"
+}
+```
+
+- `:id` must be a valid 24-character ObjectId (`400` otherwise). Query parameters are rejected with `400`.
+- Only the `orderStatus` field is accepted. Missing, `null`, non-string, or values not in the existing `ORDER_STATUSES` constant return `400`. Unexpected fields such as `paymentStatus` or `storeId` return `400`.
+- Missing order returns `404`; an order belonging to another store returns `403`; an unassigned manager returns `403`.
+- Transitions are enforced strictly; same-status, skipped, backward, and terminal-state changes return `409` with `"Invalid order status transition from <current> to <requested>."`:
+
+| Current Status | Allowed Next Statuses |
+| --- | --- |
+| `PENDING` | `CONFIRMED`, `CANCELLED` |
+| `CONFIRMED` | `PROCESSING`, `CANCELLED` |
+| `PROCESSING` | `SHIPPED`, `CANCELLED` |
+| `SHIPPED` | `DELIVERED` |
+| `DELIVERED` | none (terminal) |
+| `CANCELLED` | none (terminal) |
+
+- `CANCELLED` is allowed only before shipment (`PENDING`, `CONFIRMED`, or `PROCESSING`) and is not allowed from `SHIPPED` or `DELIVERED`. `DELIVERED` and `CANCELLED` are terminal protected states.
+- When a valid transition to `CANCELLED` succeeds, the ordered quantities are restored to each corresponding product's `stockQuantity` (items are aggregated by product ID, and the product `updatedAt` is updated). On transaction-supported deployments, the conditional order status update and all stock restoration updates run in one transaction, so either both the cancellation and restoration succeed or neither does.
+- Duplicate stock restoration is prevented in two layers: `CANCELLED` is terminal and has no allowed outgoing transitions (`409` on any repeat attempt), and the conditional order update requires the previous non-cancelled status. If two cancellation requests race, only the request that matches the previous status commits and restores stock; the other receives `409` without restoring stock again.
+- If a previously ordered product document no longer exists at cancellation time, its restoration update is skipped with a server warning; the cancellation still completes for the remaining products.
+- The update uses a conditional `findOneAndUpdate` scoped to the order ID, the manager's assigned store, and the previously read status. If a concurrent request changes the status first, the API returns `409` with `"Order status changed while updating. Please refresh and try again."`.
+- Only `orderStatus` and `updatedAt` on the order are changed (`stockQuantity`/`updatedAt` on ordered products change only for cancellation restoration). Success returns `200` with `message: "Order status updated successfully."` and the updated complete order.
+
+### Payment Handling and Ambiguities
+
+- Order creation sets `paymentStatus` to `PENDING` for both `CASH_ON_DELIVERY` and `ONLINE_PAYMENT`. It does not mark either method as paid at placement.
+- Status updates never modify `paymentStatus`. In particular, transitioning to `DELIVERED` does not mark `ONLINE_PAYMENT` or `CASH_ON_DELIVERY` orders as `PAID`, and transitioning to `CANCELLED` does not invent `FAILED`/`REFUNDED` payment or refund behavior.
+- No payment gateway integration, SSLCommerz/Stripe callback route, webhook verification, transaction record creation, or payment status transition API is implemented in this step. Nothing writes to the `transactions` collection, and no fake transaction ID is generated.
+- The assignment mentions future payment callbacks and payment-status updates, but the exact gateway contract, callback verification, COD collection confirmation, and refund rules are not defined in this step. Those behaviors are intentionally left for a separate payment integration task rather than guessed here.
+
+### Transaction and Consistency Behavior
+
+- On MongoDB replica sets and mongos deployments (the current Atlas cluster), order creation executes conditional stock decrements, order insertion, and the cart-clearing update in one transaction through `src/utils/mongo-transaction.ts`. Any validation error, stock update failure, insert failure, or cart update failure aborts the transaction, so no order is left behind, no stock remains partially decremented, and the cart is not cleared.
+- Stock decrement updates are conditional (`{ _id, stockQuantity: { $gte: quantity } }` with `$inc: { stockQuantity: -quantity }`). This prevents concurrent orders from reducing stock below zero; MongoDB transaction conflicts are retried by the driver, and the retried operation re-reads current stock and validates again. A losing request receives `409` and leaves no partial writes.
+- Eligible cancellation executes the conditional `orderStatus -> CANCELLED` update and stock restoration `$inc` updates in one transaction. If any restoration update fails, the transaction aborts and the order remains in its previous status with stock unchanged. The status guard (`orderStatus: previousStatus`) ensures only one cancellation/restoration can win.
+- The transaction helper catches the standalone “transactions not supported” error and runs the same operation without a transaction. For creation, the fallback conditionally decrements stock while tracking successful adjustments; on any failure it deletes an inserted order (if any) and restores previously decremented stock on a best-effort basis before returning the error, and it only clears the cart after a successful insert. On supported deployments the transaction guarantees atomicity.
+- The cart update filters on the cart `_id`, authenticated `customerId`, and the `updatedAt` value read during the operation. If the cart changes concurrently, the update matches zero documents and returns `409` with `"Cart changed while placing the order. Please try again."`, preventing a stale checkout from clearing newer cart contents.
+- Rejected order creation attempts leave the cart and stock unchanged and create no order. The cart is cleared only after successful stock decrement and order insertion within the same atomic operation.
+- Order numbers are generated server-side and protected by the existing unique `orders.orderNumber` index; duplicate-key collisions are retried up to five times before returning a safe `409` error.
+- Cancellation restores stock only for allowed cancellation transitions (`PENDING`, `CONFIRMED`, or `PROCESSING` → `CANCELLED`). `DELIVERED`/`CANCELLED` terminal transitions and `SHIPPED → CANCELLED` are rejected with `409` before any stock restoration. Repeated cancellation attempts do not restore stock again.
+
+### Error Responses
+
+Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Non-object/malformed body; missing/invalid `deliveryInfo` fields or contact number; invalid or missing `paymentMethod`; unexpected body fields; empty cart; unexpected query parameters; invalid order ID; missing/invalid `orderStatus`; skipped/extra query values on list pagination |
+| `401` | Missing, invalid, expired, or revoked session on any Order route |
+| `403` | Wrong role for the endpoint; store manager with no assigned store; store manager accessing or updating another store's order; unassigned manager on list/detail/status |
+| `404` | Cart references a product that no longer exists; product's store missing/inactive; order not found on detail/status |
+| `409` | Product out of stock or insufficient stock; cart contains products from multiple stores; invalid/backward/same/terminal order status transition; concurrent cart change; concurrent order status change; unrecoverable order-number collision |
+| `500` | Unexpected server/database error; returns generic `"Internal server error."` without exposing stack traces, MongoDB internals, or credentials |
+
+### Notes and Limitations
+
+- The existing `orders` collection and its indexes are reused; no new collection, field, index, dependency, seed data, or fake order was added.
+- Because the existing `Order` document references one `storeId` and one `storeManagerId`, a cart containing products from multiple stores is rejected (`409`) rather than silently split or assigned to an arbitrary store. Mixed-store checkout/cart splitting is a future workflow.
+- `discount` and `deliveryCharge` are always `0` because no coupon/discount or delivery-fee rules exist in the project currently; `totalPayable` follows `subtotal - discount + deliveryCharge`.
+- Product-level discounted prices are captured in `items[].price` and `subtotal`; order-level discounts are not implemented.
+- Successful order creation decrements each ordered product's `stockQuantity` by its ordered quantity, and an eligible cancellation restores those quantities exactly once. Cancellation attempts blocked by transition/terminal rules or repeated cancellation requests do not change stock.
+- Stock is not reserved separately before checkout; stock is decremented atomically at successful order placement. If a product no longer exists when an order is cancelled, its stock restoration is skipped.
+- There are no customer order-history, admin order-management, or customer cancellation endpoints in this step; only customer order creation and Store Manager list/detail/status APIs are implemented.
+- Order snapshots preserve product name/image/price/unit/quantity at placement. Store and manager references are also captured at placement, while Store Manager list/detail/status authorization uses the manager's current assigned store from `stores`.
+- Existing Category, Product, Admin Store Manager, Store Management, Cart, and Auth behavior remains unchanged; all verification accounts, stores, products, carts, and orders used during testing were temporary and removed afterward.

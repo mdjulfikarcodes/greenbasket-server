@@ -8,15 +8,16 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:order-stock": "node --import tsx --test tests/order-stock.test.ts",
+    "seed:categories": "tsx src/scripts/seed-categories.ts",
+    "update:category-images": "tsx src/scripts/update-category-images.ts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "@better-auth/mongo-adapter": "^1.7.30",
-    "better-auth": "^1.7.30",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
