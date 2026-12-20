@@ -23,7 +23,10 @@ import type { ProductDocument } from "../types/product.types.js";
 import type { StoreDocument } from "../types/store.types.js";
 import { HttpError, mapMongoError } from "../utils/http-error.js";
 import { runWithTransaction } from "../utils/mongo-transaction.js";
-import { assertNoQueryParameters } from "../validations/cart.validation.js";
+import {
+  assertEmptyRequestBody,
+  assertNoQueryParameters,
+} from "../validations/cart.validation.js";
 import {
   parseCreateOrderInput,
   parseOrderId,
@@ -81,6 +84,10 @@ interface StockAdjustment {
   productId: ObjectId;
   quantity: number;
 }
+
+type OrderOwnershipScope =
+  | { storeId: ObjectId; customerId?: never }
+  | { customerId: ObjectId; storeId?: never };
 
 function resolveObjectId(rawId: unknown): ObjectId | null {
   if (rawId instanceof ObjectId) {
@@ -644,7 +651,7 @@ function assertAllowedTransition(
 
 async function cancelOrderWithStockRestoration(
   orderId: ObjectId,
-  storeId: ObjectId,
+  ownership: OrderOwnershipScope,
   previousStatus: OrderStatus,
 ): Promise<OrderDocument | null> {
   return runWithTransaction(async (session) => {
@@ -654,7 +661,7 @@ async function cancelOrderWithStockRestoration(
     const updatedOrder = await orders.findOneAndUpdate(
       {
         _id: orderId,
-        storeId,
+        ...ownership,
         orderStatus: previousStatus,
       },
       {
@@ -676,6 +683,18 @@ async function cancelOrderWithStockRestoration(
     await restoreOrderStock(updatedOrder, now, session);
     return updatedOrder;
   });
+}
+
+function parseCustomerOrderId(rawId: unknown): ObjectId {
+  try {
+    return parseOrderId(rawId);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 400) {
+      throw new HttpError(404, "Order not found.");
+    }
+
+    throw error;
+  }
 }
 
 export const createOrder: RequestHandler = async (
@@ -701,6 +720,116 @@ export const createOrder: RequestHandler = async (
         "Unable to create an order with a unique order number. Please try again.",
       ),
     );
+  }
+};
+
+export const getCustomerOrders: RequestHandler = async (
+  request,
+  response,
+  next,
+) => {
+  try {
+    const customerId = getAuthenticatedCustomerId(response);
+    const query = parseOrderListQuery(request.query);
+    const orders = getOrdersCollection();
+    const filter = { customerId };
+    const skip = (query.page - 1) * query.limit;
+
+    const [total, orderDocuments] = await Promise.all([
+      orders.countDocuments(filter),
+      orders
+        .find(filter)
+        .sort({ createdAt: -1, _id: 1 })
+        .skip(skip)
+        .limit(query.limit)
+        .toArray(),
+    ]);
+
+    response.status(200).json({
+      status: "success",
+      pagination: createPagination(total, query.page, query.limit),
+      data: orderDocuments.map(toOrderResponse),
+    });
+  } catch (error) {
+    next(mapMongoError(error));
+  }
+};
+
+export const getCustomerOrderById: RequestHandler = async (
+  request,
+  response,
+  next,
+) => {
+  try {
+    assertNoQueryParameters(request.query);
+    const customerId = getAuthenticatedCustomerId(response);
+    const orderId = parseCustomerOrderId(request.params.id);
+    const order = await getOrdersCollection().findOne({
+      _id: orderId,
+      customerId,
+    });
+
+    if (!order) {
+      throw new HttpError(404, "Order not found.");
+    }
+
+    response.status(200).json({
+      status: "success",
+      data: toOrderResponse(order),
+    });
+  } catch (error) {
+    next(mapMongoError(error));
+  }
+};
+
+export const cancelCustomerOrder: RequestHandler = async (
+  request,
+  response,
+  next,
+) => {
+  try {
+    assertNoQueryParameters(request.query);
+    const customerId = getAuthenticatedCustomerId(response);
+    assertEmptyRequestBody(request.body);
+    const orderId = parseCustomerOrderId(request.params.id);
+    const orders = getOrdersCollection();
+    const existingOrder = await orders.findOne({
+      _id: orderId,
+      customerId,
+    });
+
+    if (!existingOrder) {
+      throw new HttpError(404, "Order not found.");
+    }
+
+    assertAllowedTransition(existingOrder.orderStatus, "CANCELLED");
+
+    const updatedOrder = await cancelOrderWithStockRestoration(
+      orderId,
+      { customerId },
+      existingOrder.orderStatus,
+    );
+
+    if (!updatedOrder) {
+      const latestOrder = await orders.findOne({ _id: orderId });
+
+      if (!latestOrder || !latestOrder.customerId.equals(customerId)) {
+        throw new HttpError(404, "Order not found.");
+      }
+
+      throw new HttpError(
+        409,
+        "Order status changed while cancelling. Please refresh and try again.",
+      );
+    }
+
+    response.status(200).json({
+      status: "success",
+      message: "Order cancelled successfully.",
+      data: toOrderResponse(updatedOrder),
+    });
+  } catch (error) {
+    next(mapMongoError(error));
   }
 };
 
@@ -800,7 +929,7 @@ export const updateStoreManagerOrderStatus: RequestHandler = async (
       input.orderStatus === "CANCELLED"
         ? await cancelOrderWithStockRestoration(
             orderId,
-            store._id,
+            { storeId: store._id },
             existingOrder.orderStatus,
           )
         : await orders.findOneAndUpdate(

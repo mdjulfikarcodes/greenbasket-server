@@ -1,7 +1,10 @@
 import { Router } from "express";
 
 import {
+  cancelCustomerOrder,
   createOrder,
+  getCustomerOrderById,
+  getCustomerOrders,
   getStoreManagerOrderById,
   getStoreManagerOrders,
   updateStoreManagerOrderStatus,
@@ -18,6 +21,24 @@ orderRouter.post(
   requireAuth,
   requireRoles("NORMAL_USER"),
   createOrder,
+);
+orderRouter.get(
+  "/orders",
+  requireAuth,
+  requireRoles("NORMAL_USER"),
+  getCustomerOrders,
+);
+orderRouter.get(
+  "/orders/:id",
+  requireAuth,
+  requireRoles("NORMAL_USER"),
+  getCustomerOrderById,
+);
+orderRouter.patch(
+  "/orders/:id/cancel",
+  requireAuth,
+  requireRoles("NORMAL_USER"),
+  cancelCustomerOrder,
 );
 orderRouter.get(
   "/store-manager/orders",

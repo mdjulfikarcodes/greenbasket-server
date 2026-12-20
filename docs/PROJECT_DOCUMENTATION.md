@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders including customer order history and cancellation, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -37,7 +37,7 @@ greenbasket-server/
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
 │   │   ├── dashboard.controller.ts # Admin, Store Manager, and Customer overview handlers
-│   │   ├── order.controller.ts     # Order creation and Store Manager order API handlers
+│   │   ├── order.controller.ts     # Customer order + Store Manager order API handlers
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
 │   ├── lib/
@@ -1084,7 +1084,7 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 
 ## 12. Order Management API
 
-Order endpoints are implemented in `src/routes/order.routes.ts` and `src/controllers/order.controller.ts`, with request, ID, status, and pagination validation in `src/validations/order.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Order`/`OrderItem`/`OrderDocument` types, `getOrdersCollection()`, `getCartsCollection()`, `getProductsCollection()`, `getStoresCollection()`, `ORDER_STATUSES`, `PAYMENT_METHODS`, `requireAuth`, `requireRoles`, `HttpError`, `mapMongoError`, and the existing pagination/error conventions. No duplicate models, collections, fields, indexes, seed data, or dependencies were added. Customer/admin order history endpoints, payment gateway callbacks, refunds, and delivery tracking are outside this step.
+Order endpoints are implemented in `src/routes/order.routes.ts` and `src/controllers/order.controller.ts`, with request, ID, status, and pagination validation in `src/validations/order.validation.ts`. The router is mounted under `/api` in `src/app.ts`. The APIs reuse the existing `Order`/`OrderItem`/`OrderDocument` types, `getOrdersCollection()`, `getCartsCollection()`, `getProductsCollection()`, `getStoresCollection()`, `ORDER_STATUSES`, `PAYMENT_METHODS`, `requireAuth`, `requireRoles`, `HttpError`, `mapMongoError`, and the existing pagination/error conventions. No duplicate models, collections, fields, indexes, seed data, or dependencies were added. Customer order history/detail/cancellation endpoints are documented in §16; admin order-management endpoints, payment gateway callbacks, refunds, and delivery tracking remain outside this step.
 
 ### Endpoints and Access
 
@@ -1312,7 +1312,7 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 - Product-level discounted prices are captured in `items[].price` and `subtotal`; order-level discounts are not implemented.
 - Successful order creation decrements each ordered product's `stockQuantity` by its ordered quantity, and an eligible cancellation restores those quantities exactly once. Cancellation attempts blocked by transition/terminal rules or repeated cancellation requests do not change stock.
 - Stock is not reserved separately before checkout; stock is decremented atomically at successful order placement. If a product no longer exists when an order is cancelled, its stock restoration is skipped.
-- There are no dedicated customer order-history or customer cancellation endpoints in this step; customer order creation, Store Manager list/detail/status APIs, and the Customer Dashboard Overview API (§14) are implemented.
+- Customer order listing, detail, and cancellation APIs are implemented in §16 alongside customer order creation and the Store Manager list/detail/status APIs. The Customer Dashboard Overview API is documented in §14.
 - Order snapshots preserve product name/image/price/unit/quantity at placement. Store and manager references are also captured at placement, while Store Manager list/detail/status authorization uses the manager's current assigned store from `stores`.
 - Existing Category, Product, Admin Store Manager, Store Management, Cart, and Auth behavior remains unchanged; all verification accounts, stores, products, carts, and orders used during testing were temporary and removed afterward.
 
@@ -1625,3 +1625,154 @@ Verified with temporary Better Auth accounts, a temporary store, product, orders
 - All temporary records were removed and database collection counts matched the pre-test baseline.
 - `npx tsc --noEmit` — passed.
 - `npm run build` — passed.
+
+---
+
+## 16. Customer Orders and Order Cancellation API
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/orders` | `NORMAL_USER` session | `200` paginated list of the authenticated customer's orders, newest first |
+| `GET /api/orders/:id` | `NORMAL_USER` session | `200` complete details for the authenticated customer's own order |
+| `PATCH /api/orders/:id/cancel` | `NORMAL_USER` session | `200` cancel an eligible order and restore its product stock once |
+
+- Every route runs `requireAuth` followed by `requireRoles("NORMAL_USER")`.
+- Missing, invalid, expired, or revoked sessions return `401` with `"Authentication is required."`.
+- `ADMIN` and `STORE_MANAGER` accounts return `403` with `"Insufficient permissions for this operation."`.
+- The customer ID is derived only from the trusted verified session user (`response.locals.user.id`) as a MongoDB `ObjectId`; `customerId` is never accepted from query parameters, body fields, or headers.
+- The implementation reuses the existing `Order`/`OrderItem`/`OrderDocument` types, `getOrdersCollection()`, `getProductsCollection()`, the existing `orders_customer_created_at_idx` index, pagination helpers, validation helpers, `HttpError`, `mapMongoError`, and the existing order status transition/cancellation/stock-restoration logic. No new collection, schema field, index, dependency, or payment behavior was added.
+
+### Listing Customer Orders
+
+`GET /api/orders`
+
+Query parameters (same validation as Store Manager order listing):
+
+| Parameter | Default | Rules |
+| --- | --- | --- |
+| `page` | `1` | Positive integer |
+| `limit` | `10` | Positive integer from `1` to `100` |
+
+- Unexpected query parameters, including a spoofed `customerId`, return `400`.
+- The query filter is always `{ customerId }` derived from the session, so other customers' orders are never returned.
+- Results are sorted by `{ createdAt: -1, _id: 1 }` (newest first) and paginated with the existing `{ total, page, limit, totalPages }` shape.
+- An empty list returns `data: []` and pagination with `total: 0`.
+
+Response:
+
+```json
+{
+  "status": "success",
+  "pagination": {
+    "total": 4,
+    "page": 1,
+    "limit": 2,
+    "totalPages": 2
+  },
+  "data": [
+    {
+      "_id": "6b27662f55eb6002ca34272a",
+      "orderNumber": "GB-20261220-A1B2C3D4",
+      "customerId": "6b25147e650b8d9093045790",
+      "storeId": "6b262d10bc5dbd9b77ac890f",
+      "storeManagerId": "6b269d0ce926d8bd885a326b",
+      "items": [
+        {
+          "productId": "6b262d23bc5dbd9b77ac8910",
+          "name": "Organic Apple",
+          "imageUrl": "https://example.com/product.jpg",
+          "price": 100,
+          "unit": "piece",
+          "quantity": 2
+        }
+      ],
+      "subtotal": 200,
+      "discount": 0,
+      "deliveryCharge": 0,
+      "totalPayable": 200,
+      "deliveryInfo": {
+        "customerName": "Ayesha Rahman",
+        "contactNumber": "+880 1712-345678",
+        "address": "House 10, Road 5, Dhanmondi, Dhaka"
+      },
+      "paymentMethod": "CASH_ON_DELIVERY",
+      "paymentStatus": "PENDING",
+      "orderStatus": "PENDING",
+      "createdAt": "2026-12-20T14:01:00.000Z",
+      "updatedAt": "2026-12-20T14:01:00.000Z"
+    }
+  ]
+}
+```
+
+Each order includes `orderNumber`, `items`, `totalPayable`, `orderStatus`, `paymentStatus`, and `createdAt`, along with the existing full order response fields.
+
+### Order Detail
+
+`GET /api/orders/:id`
+
+- Queries `orders` with both `{ _id: orderId, customerId }` from the verified session.
+- Returns `200` with the same complete `toOrderResponse` shape shown above.
+- Malformed IDs, nonexistent orders, and orders belonging to another customer all return `404` with `"Order not found."`, so inaccessible orders are not disclosed.
+- Unexpected query parameters return `400`.
+
+### Order Cancellation
+
+`PATCH /api/orders/:id/cancel`
+
+- Requires an empty request body; unexpected body fields return `400`. Unexpected query parameters also return `400`; malformed IDs return `404`.
+- The order is resolved with `{ _id, customerId }` from the verified session. Nonexistent or other-customer orders return `404` and are not modified.
+- Cancellation follows the existing `ALLOWED_ORDER_STATUS_TRANSITIONS` rules: only `PENDING`, `CONFIRMED`, and `PROCESSING` orders may transition to `CANCELLED`. `SHIPPED`, `DELIVERED`, `CANCELLED` (including duplicates), and any other invalid transition return `409` with `"Invalid order status transition from <status> to CANCELLED."`.
+- Eligible cancellation reuses the existing transactional cancellation helper: the status update is conditional on `{ _id, customerId, orderStatus: previousStatus }`, and only the request that wins that conditional update calls `restoreOrderStock`.
+- Product stock is restored by aggregating ordered quantities per product and incrementing `stockQuantity` inside the same transaction-supported operation as the status update. If the conditional update fails because a concurrent cancellation or status change already happened, the request returns `409` (`"Order status changed while cancelling. Please refresh and try again."`) and does not restore stock again. A duplicate or concurrent duplicate cancellation therefore restores stock exactly once.
+- Only `orderStatus` and `updatedAt` on the order are changed. `paymentStatus` is never marked paid and no payment gateway or refund logic was introduced.
+
+Success response:
+
+```json
+{
+  "status": "success",
+  "message": "Order cancelled successfully.",
+  "data": {
+    "_id": "6b27662f55eb6002ca34272a",
+    "orderNumber": "GB-20261220-A1B2C3D4",
+    "orderStatus": "CANCELLED",
+    "paymentStatus": "PENDING"
+  }
+}
+```
+
+(The actual `data` contains the full order response shape.)
+
+### Error Responses
+
+Errors use the existing `{ "status": "error", "message": "<reason>" }` envelope:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Invalid `page`/`limit` or unexpected query parameters; unexpected cancel request body; malformed JSON |
+| `401` | Missing, invalid, expired, or revoked session |
+| `403` | `ADMIN` or `STORE_MANAGER` calling customer-only routes |
+| `404` | Invalid/malformed order ID, nonexistent order, or order owned by another customer |
+| `409` | Invalid cancellation transition (`SHIPPED`/`DELIVERED`/`CANCELLED`) or concurrent status change while cancelling |
+| `500` | Unexpected server/database error; returns generic `"Internal server error."` |
+
+### Test Results
+
+Verified by `tests/customer-orders.test.ts` (`npm run test:customer-orders`) with temporary Better Auth accounts, a temporary store, products, and orders, all removed afterward:
+
+- Customer with 4 orders received only their own orders. `page=1&limit=2` returned the 2 newest orders and `page=2&limit=2` returned the 2 older orders with `{ total: 4, page, limit, totalPages: 2 }`; out-of-range pages returned `data: []`.
+- Orders included `orderNumber`, `items`, `totalPayable`, `orderStatus`, `paymentStatus`, and `createdAt`.
+- A second customer initially received an empty list and, after placing an order, saw only that order; the first customer's list remained limited to their own 4 orders.
+- The customer's own detail returned `200` with full order data; another customer's detail, malformed IDs, and unknown IDs returned `404`; query parameter spoofing returned `400`.
+- Eligible cancellations from `PENDING`, `CONFIRMED`, and `PROCESSING` restored stock exactly once and set `orderStatus: "CANCELLED"` while keeping `paymentStatus: "PENDING"`.
+- Duplicate cancellation, cancellation from `SHIPPED`, other-customer cancellation, and invalid cancel bodies were rejected (`409`/`404`/`400`) without changing stock.
+- Concurrent duplicate cancellation returned one `200` and one `409` and restored stock exactly once.
+- `ADMIN` and `STORE_MANAGER` requests to all three routes returned `403`; unauthenticated and invalid-session requests returned `401`.
+- `npm run test:order-stock` (9 tests) passed, confirming existing Store Manager order APIs and cancellation/stock behavior remain intact.
+- All temporary records were removed and database collection counts matched the pre-test baseline.
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+- Lint: no lint script/ESLint configuration exists in `greenbasket-server` (see `package.json`); `npm run lint` is unavailable.
