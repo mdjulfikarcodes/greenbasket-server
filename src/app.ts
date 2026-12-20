@@ -8,6 +8,7 @@ import { env } from "./config/env.js";
 import { adminStoreManagerRouter } from "./routes/admin-store-manager.routes.js";
 import { cartRouter } from "./routes/cart.routes.js";
 import { categoryRouter } from "./routes/category.routes.js";
+import { dashboardRouter } from "./routes/dashboard.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import { orderRouter } from "./routes/order.routes.js";
 import { productRouter } from "./routes/product.routes.js";
@@ -41,6 +42,7 @@ app.use("/api", adminStoreManagerRouter);
 app.use("/api", storeRouter);
 app.use("/api", cartRouter);
 app.use("/api", orderRouter);
+app.use("/api", dashboardRouter);
 
 const notFoundHandler: RequestHandler = (request, response) => {
   response.status(404).json({

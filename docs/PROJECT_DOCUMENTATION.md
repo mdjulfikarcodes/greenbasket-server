@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, and orders), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders, and store-manager dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -36,6 +36,7 @@ greenbasket-server/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
+│   │   ├── dashboard.controller.ts # Store Manager overview statistics handlers
 │   │   ├── order.controller.ts     # Order creation and Store Manager order API handlers
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
@@ -69,6 +70,7 @@ greenbasket-server/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
+│   │   ├── dashboard.routes.ts   # Store Manager overview API route
 │   │   ├── order.routes.ts       # Customer order + Store Manager order API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   ├── store.routes.ts       # Store Management API routes
@@ -1313,3 +1315,120 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 - There are no customer order-history, admin order-management, or customer cancellation endpoints in this step; only customer order creation and Store Manager list/detail/status APIs are implemented.
 - Order snapshots preserve product name/image/price/unit/quantity at placement. Store and manager references are also captured at placement, while Store Manager list/detail/status authorization uses the manager's current assigned store from `stores`.
 - Existing Category, Product, Admin Store Manager, Store Management, Cart, and Auth behavior remains unchanged; all verification accounts, stores, products, carts, and orders used during testing were temporary and removed afterward.
+
+---
+
+## 13. Store Manager Dashboard Overview API
+
+### Root Cause
+
+Investigation of the Store Manager overview flow found that `greenbasket-client` already requests `GET /api/dashboard/store-manager/overview`, but `greenbasket-server` had no matching route, controller, or MongoDB aggregation. Express therefore fell through to the global not-found handler and returned `404`, so the dashboard displayed its endpoint-unavailable state and no live statistics. The problem was a missing backend endpoint, not an incorrect count in an existing aggregation.
+
+### Files Changed
+
+- `src/controllers/dashboard.controller.ts` *(new)* — authenticated store resolution, product/order aggregation pipelines, numeric defaults, and response serialization.
+- `src/routes/dashboard.routes.ts` *(new)* — `STORE_MANAGER`-protected overview route.
+- `src/app.ts` — mounts `dashboardRouter` under `/api`.
+- `docs/PROJECT_DOCUMENTATION.md` — root cause, endpoint, aggregation logic, security, and test results.
+
+No frontend files, auth architecture, existing collections, or unrelated APIs were changed.
+
+### Endpoint and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/dashboard/store-manager/overview` | `STORE_MANAGER` session | `200` with the eight live statistics |
+
+- The route runs `requireAuth` and then `requireRoles("STORE_MANAGER")`.
+- Missing, invalid, expired, or revoked sessions return `401` with `"Authentication is required."`.
+- `ADMIN` and `NORMAL_USER` accounts return `403` with `"Insufficient permissions for this operation."`.
+- The store manager ID is taken only from the verified session user in `response.locals.user`; no user or store identifier is accepted from the client.
+- The assigned store is resolved server-side from `stores` by `storeManagerId` (lowest `_id` first, matching the existing Store Manager order/product convention). A manager with no assigned store receives `403` with `"No store is assigned to this store manager account."`.
+- Query parameters, including a spoofed `storeId`, are rejected with `400`. Managers therefore cannot request another store's statistics.
+
+### Response Structure
+
+`GET /api/dashboard/store-manager/overview`
+
+```json
+{
+  "status": "success",
+  "data": {
+    "totalProducts": 1,
+    "availableProducts": 1,
+    "lowStockProducts": 0,
+    "outOfStockProducts": 0,
+    "totalOrders": 0,
+    "pendingOrders": 0,
+    "completedOrders": 0,
+    "totalSales": 0
+  }
+}
+```
+
+- All eight values are always present and numeric. Empty aggregations return `0`, never `null`, strings, mock values, or hardcoded data.
+- `totalSales` is rounded to two decimal places.
+- The frontend service already normalizes the `{ status, data }` envelope and reads `data`.
+
+### Aggregation Logic
+
+Both aggregations start with `{ $match: { storeId: assignedStore._id } }`, so products and orders from any other store are excluded.
+
+Product statistics:
+
+| Field | Logic |
+| --- | --- |
+| `totalProducts` | Count of all products with the assigned `storeId` |
+| `availableProducts` | Products with `stockQuantity > 0` |
+| `lowStockProducts` | Products with `0 < stockQuantity <= 10` |
+| `outOfStockProducts` | Products with `stockQuantity <= 0` |
+
+- Available products include low-stock products, matching the existing product availability definition (`stockQuantity > 0`).
+- A low-stock threshold of **10 units** is used because the assignment does not define a threshold. This is the only inferred business rule and is documented here for clarity.
+- Missing or malformed stock values are treated as `0` for defensive aggregation; valid Product API data is always a non-negative integer.
+
+Order statistics:
+
+| Field | Logic |
+| --- | --- |
+| `totalOrders` | Count of all orders with the assigned `storeId` |
+| `pendingOrders` | Orders whose `orderStatus` is exactly `PENDING` |
+| `completedOrders` | Orders whose `orderStatus` is exactly `DELIVERED` |
+| `totalSales` | Sum of `totalPayable` for store orders whose `paymentStatus` is `PAID` |
+
+- Status counts use the existing `ORDER_STATUSES` definitions: `PENDING`, `CONFIRMED`, `PROCESSING`, `SHIPPED`, `DELIVERED`, and `CANCELLED`.
+- `totalSales` counts actual successful payment records only. `PENDING`, `FAILED`, and `REFUNDED` payments contribute `0`, so merely placing or delivering an unpaid online order does not inflate sales.
+- `CANCELLED` orders remain included in `totalOrders` (the historical order count) but only contribute to `totalSales` if their payment record is still `PAID`; refunded payments are excluded.
+
+### Test Results
+
+Verified against the existing Store Manager account and its assigned store:
+
+- Assigned store: `Demra Store` with one product (`Organic Apple`, stock `694`).
+- Actual live response:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "totalProducts": 1,
+    "availableProducts": 1,
+    "lowStockProducts": 0,
+    "outOfStockProducts": 0,
+    "totalOrders": 0,
+    "pendingOrders": 0,
+    "completedOrders": 0,
+    "totalSales": 0
+  }
+}
+```
+
+Additional temporary verification data, created and removed within the existing store:
+
+- Products with stock `694`, `5`, `10`, `0`, and `50` produced `totalProducts: 5`, `availableProducts: 4`, `lowStockProducts: 2`, and `outOfStockProducts: 1`.
+- Five orders produced `totalOrders: 5`, `pendingOrders: 1`, `completedOrders: 2`, and `totalSales: 290.5` from the two `PAID` orders.
+- A second temporary manager/store returned only its own `1` product and `1` order, confirming store isolation.
+- Unassigned manager, `ADMIN`, and `NORMAL_USER` requests returned `403`; unauthenticated and invalid-session requests returned `401`; a spoofed `storeId` query returned `400`.
+- All temporary users, sessions, stores, products, and orders were removed, and database collection counts matched the pre-test baseline.
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
