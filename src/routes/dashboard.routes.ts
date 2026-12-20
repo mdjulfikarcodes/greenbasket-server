@@ -1,6 +1,9 @@
 import { Router } from "express";
 
-import { getStoreManagerOverview } from "../controllers/dashboard.controller.js";
+import {
+  getCustomerOverview,
+  getStoreManagerOverview,
+} from "../controllers/dashboard.controller.js";
 import {
   requireAuth,
   requireRoles,
@@ -13,4 +16,11 @@ dashboardRouter.get(
   requireAuth,
   requireRoles("STORE_MANAGER"),
   getStoreManagerOverview,
+);
+
+dashboardRouter.get(
+  "/dashboard/customer/overview",
+  requireAuth,
+  requireRoles("NORMAL_USER"),
+  getCustomerOverview,
 );

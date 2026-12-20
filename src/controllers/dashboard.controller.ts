@@ -1,6 +1,7 @@
 import type { RequestHandler, Response } from "express";
 import { ObjectId } from "mongodb";
 
+import type { OrderStatus } from "../constants/domain.js";
 import {
   getOrdersCollection,
   getProductsCollection,
@@ -12,6 +13,7 @@ import { assertNoQueryParameters } from "../validations/cart.validation.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 const LOW_STOCK_THRESHOLD = 10;
+const RECENT_ORDERS_LIMIT = 5;
 
 interface ProductOverviewStats {
   totalProducts: number;
@@ -33,6 +35,25 @@ interface ProductStatsAggregation extends ProductOverviewStats {
 
 interface OrderStatsAggregation extends OrderOverviewStats {
   _id: null;
+}
+
+interface CustomerOrderStats {
+  totalOrders: number;
+  pendingOrders: number;
+  completedOrders: number;
+  cancelledOrders: number;
+}
+
+interface CustomerOrderStatsAggregation extends CustomerOrderStats {
+  _id: null;
+}
+
+interface RecentCustomerOrder {
+  id: string;
+  orderNumber: string;
+  status: OrderStatus;
+  total: number;
+  createdAt: Date;
 }
 
 function getAuthenticatedStoreManagerId(response: Response): ObjectId {
@@ -144,6 +165,93 @@ async function getProductStats(
   };
 }
 
+function getAuthenticatedCustomerId(response: Response): ObjectId {
+  const user = response.locals.user as
+    | { id?: unknown; role?: unknown }
+    | undefined;
+
+  if (!user) {
+    throw new HttpError(401, "Authentication is required.");
+  }
+
+  if (user.role !== "NORMAL_USER") {
+    throw new HttpError(403, "Insufficient permissions for this operation.");
+  }
+
+  const rawUserId = user.id;
+  let userId: ObjectId;
+
+  if (rawUserId instanceof ObjectId) {
+    userId = rawUserId;
+  } else if (
+    typeof rawUserId === "string" &&
+    OBJECT_ID_PATTERN.test(rawUserId) &&
+    ObjectId.isValid(rawUserId)
+  ) {
+    userId = new ObjectId(rawUserId);
+  } else {
+    throw new HttpError(401, "Authentication is required.");
+  }
+
+  return userId;
+}
+
+async function getCustomerOrderStats(
+  customerId: ObjectId,
+): Promise<CustomerOrderStats> {
+  const [stats] = await getOrdersCollection()
+    .aggregate<CustomerOrderStatsAggregation>([
+      { $match: { customerId } },
+      {
+        $group: {
+          _id: null,
+          totalOrders: { $sum: 1 },
+          pendingOrders: {
+            $sum: {
+              $cond: [{ $eq: ["$orderStatus", "PENDING"] }, 1, 0],
+            },
+          },
+          completedOrders: {
+            $sum: {
+              $cond: [{ $eq: ["$orderStatus", "DELIVERED"] }, 1, 0],
+            },
+          },
+          cancelledOrders: {
+            $sum: {
+              $cond: [{ $eq: ["$orderStatus", "CANCELLED"] }, 1, 0],
+            },
+          },
+        },
+      },
+    ])
+    .toArray();
+
+  return {
+    totalOrders: toFiniteNumber(stats?.totalOrders),
+    pendingOrders: toFiniteNumber(stats?.pendingOrders),
+    completedOrders: toFiniteNumber(stats?.completedOrders),
+    cancelledOrders: toFiniteNumber(stats?.cancelledOrders),
+  };
+}
+
+async function getRecentCustomerOrders(
+  customerId: ObjectId,
+): Promise<RecentCustomerOrder[]> {
+  const orders = await getOrdersCollection()
+    .find({ customerId })
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(RECENT_ORDERS_LIMIT)
+    .toArray();
+
+  return orders.map((order) => ({
+    id: order._id.toHexString(),
+    orderNumber: order.orderNumber,
+    status: order.orderStatus,
+    total: roundCurrency(order.totalPayable),
+    createdAt: order.createdAt,
+  }));
+}
+
 async function getOrderStats(storeId: ObjectId): Promise<OrderOverviewStats> {
   const [stats] = await getOrdersCollection()
     .aggregate<OrderStatsAggregation>([
@@ -203,6 +311,32 @@ export const getStoreManagerOverview: RequestHandler = async (
       data: {
         ...productStats,
         ...orderStats,
+      },
+    });
+  } catch (error) {
+    next(mapMongoError(error));
+  }
+};
+
+export const getCustomerOverview: RequestHandler = async (
+  request,
+  response,
+  next,
+) => {
+  try {
+    assertNoQueryParameters(request.query);
+    const customerId = getAuthenticatedCustomerId(response);
+    const [orderStats, recentOrders] = await Promise.all([
+      getCustomerOrderStats(customerId),
+      getRecentCustomerOrders(customerId),
+    ]);
+
+    response.status(200).json({
+      status: "success",
+      data: {
+        ...orderStats,
+        recentOrdersCount: recentOrders.length,
+        recentOrders,
       },
     });
   } catch (error) {

@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders, and store-manager dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders, and store-manager and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -36,7 +36,7 @@ greenbasket-server/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
-│   │   ├── dashboard.controller.ts # Store Manager overview statistics handlers
+│   │   ├── dashboard.controller.ts # Store Manager and Customer overview handlers
 │   │   ├── order.controller.ts     # Order creation and Store Manager order API handlers
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
@@ -70,7 +70,7 @@ greenbasket-server/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
-│   │   ├── dashboard.routes.ts   # Store Manager overview API route
+│   │   ├── dashboard.routes.ts   # Store Manager and Customer overview API routes
 │   │   ├── order.routes.ts       # Customer order + Store Manager order API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   ├── store.routes.ts       # Store Management API routes
@@ -1312,7 +1312,7 @@ Errors use the shared envelope `{ "status": "error", "message": "<reason>" }`:
 - Product-level discounted prices are captured in `items[].price` and `subtotal`; order-level discounts are not implemented.
 - Successful order creation decrements each ordered product's `stockQuantity` by its ordered quantity, and an eligible cancellation restores those quantities exactly once. Cancellation attempts blocked by transition/terminal rules or repeated cancellation requests do not change stock.
 - Stock is not reserved separately before checkout; stock is decremented atomically at successful order placement. If a product no longer exists when an order is cancelled, its stock restoration is skipped.
-- There are no customer order-history, admin order-management, or customer cancellation endpoints in this step; only customer order creation and Store Manager list/detail/status APIs are implemented.
+- There are no dedicated customer order-history or customer cancellation endpoints in this step; customer order creation, Store Manager list/detail/status APIs, and the Customer Dashboard Overview API (§14) are implemented.
 - Order snapshots preserve product name/image/price/unit/quantity at placement. Store and manager references are also captured at placement, while Store Manager list/detail/status authorization uses the manager's current assigned store from `stores`.
 - Existing Category, Product, Admin Store Manager, Store Management, Cart, and Auth behavior remains unchanged; all verification accounts, stores, products, carts, and orders used during testing were temporary and removed afterward.
 
@@ -1430,5 +1430,114 @@ Additional temporary verification data, created and removed within the existing 
 - A second temporary manager/store returned only its own `1` product and `1` order, confirming store isolation.
 - Unassigned manager, `ADMIN`, and `NORMAL_USER` requests returned `403`; unauthenticated and invalid-session requests returned `401`; a spoofed `storeId` query returned `400`.
 - All temporary users, sessions, stores, products, and orders were removed, and database collection counts matched the pre-test baseline.
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+
+---
+
+## 14. Customer Dashboard Overview API
+
+### Root Cause
+
+`greenbasket-client` already requests `GET /api/dashboard/customer/overview`, but `greenbasket-server` had no matching route, controller, or MongoDB aggregation. Express fell through to the not-found handler and returned `404`, so the Customer Dashboard could not display live order statistics or recent orders. The issue was the missing backend endpoint, not incorrect data in an existing aggregation.
+
+### Files Changed
+
+- `src/controllers/dashboard.controller.ts` — added authenticated customer resolution, customer-scoped order statistics aggregation, recent-order query, numeric defaults, and response serialization.
+- `src/routes/dashboard.routes.ts` — added the `NORMAL_USER`-protected customer overview route.
+- `docs/PROJECT_DOCUMENTATION.md` — documented the endpoint, response structure, aggregation logic, security, and test results.
+
+No frontend files, authentication architecture, existing collections, indexes, or unrelated APIs were changed.
+
+### Endpoint and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/dashboard/customer/overview` | `NORMAL_USER` session | `200` with the customer's live order statistics and recent orders |
+
+- The route runs `requireAuth` and then `requireRoles("NORMAL_USER")`.
+- Missing, invalid, expired, or revoked sessions return `401` with `"Authentication is required."`.
+- `ADMIN` and `STORE_MANAGER` accounts return `403` with `"Insufficient permissions for this operation."`.
+- The customer ID is derived only from the trusted verified session user in `response.locals.user` as a MongoDB `ObjectId`. `customerId` is never accepted from query parameters, body fields, or headers.
+- Query parameters, including a spoofed `customerId`, are rejected with `400` instead of being used to resolve orders.
+
+### Response Structure
+
+`GET /api/dashboard/customer/overview`
+
+Empty customer:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "totalOrders": 0,
+    "pendingOrders": 0,
+    "completedOrders": 0,
+    "cancelledOrders": 0,
+    "recentOrdersCount": 0,
+    "recentOrders": []
+  }
+}
+```
+
+Customer with orders:
+
+```json
+{
+  "status": "success",
+  "data": {
+    "totalOrders": 6,
+    "pendingOrders": 1,
+    "completedOrders": 2,
+    "cancelledOrders": 1,
+    "recentOrdersCount": 5,
+    "recentOrders": [
+      {
+        "id": "6b27662f55eb6002ca34272a",
+        "orderNumber": "GB-20261220-A1B2C3D4",
+        "status": "PENDING",
+        "total": 120.5,
+        "createdAt": "2026-12-20T11:50:00.000Z"
+      }
+    ]
+  }
+}
+```
+
+- `recentOrders` entries expose the order number (`orderNumber`), order date (`createdAt`), total amount (`total`, from the stored `totalPayable` rounded to two decimals), and current order status (`status`, from `orderStatus`).
+- `id` is included as the order document ID for stable frontend keys, and `recentOrdersCount` lets the dashboard show the number of recent orders directly.
+- All four statistics and `recentOrdersCount` are always numeric; empty results are `0`, never `null`, strings, mock values, or hardcoded data.
+- `recentOrders` is always an array (empty when the customer has no orders).
+
+### Aggregation and Query Logic
+
+- Statistics start with `{ $match: { customerId } }`, where `customerId` is the verified logged-in customer's ObjectId, so other customers' orders are excluded.
+- Recent orders use `find({ customerId })`, sorted by `{ createdAt: -1, _id: -1 }` for newest-first ordering, with a limit of **5** orders.
+- The 5-order recent limit is a documented presentation choice because the assignment specifies a recent-order summary without a fixed count.
+
+| Field | Logic |
+| --- | --- |
+| `totalOrders` | Count of all orders whose `customerId` is the authenticated customer |
+| `pendingOrders` | Orders whose `orderStatus` is exactly `PENDING` |
+| `completedOrders` | Orders whose `orderStatus` is exactly `DELIVERED` |
+| `cancelledOrders` | Orders whose `orderStatus` is exactly `CANCELLED` |
+| `recentOrders` | Up to 5 customer orders, newest first, with order number, date, total, and current status |
+| `recentOrdersCount` | Number of entries returned in `recentOrders` |
+
+- Status counts reuse the existing `ORDER_STATUSES` definitions: `PENDING`, `CONFIRMED`, `PROCESSING`, `SHIPPED`, `DELIVERED`, and `CANCELLED`. `totalOrders` includes orders in every status, including `CANCELLED`.
+- The existing `orders` collection, `Order`/`OrderDocument` types, `ORDER_STATUSES` constants, and `orders_customer_created_at_idx` index are reused; no schema or index changes were added.
+
+### Test Results
+
+Verified with temporary Better Auth accounts, a temporary store, and temporary orders, all removed afterward:
+
+- Customer with no orders returned `totalOrders: 0`, `pendingOrders: 0`, `completedOrders: 0`, `cancelledOrders: 0`, `recentOrdersCount: 0`, and `recentOrders: []`.
+- Customer with 6 orders (`PENDING`, `DELIVERED`, `CANCELLED`, `CONFIRMED`, `SHIPPED`, `DELIVERED`) returned `totalOrders: 6`, `pendingOrders: 1`, `completedOrders: 2`, and `cancelledOrders: 1`.
+- Recent orders returned the 5 newest orders only, sorted newest first by `createdAt`, each with the expected `orderNumber`, `status`, `total`, and ISO `createdAt`.
+- A second customer initially received all zeros, then received only their own 1 order after one was added; the first customer's counts and recent orders remained unchanged, confirming customer isolation.
+- A spoofed `?customerId=<other customer>` query returned `400`.
+- `ADMIN` and `STORE_MANAGER` requests returned `403`; unauthenticated and invalid-session requests returned `401`.
+- All temporary records were removed and database collection counts matched the pre-test baseline.
 - `npx tsc --noEmit` — passed.
 - `npm run build` — passed.
