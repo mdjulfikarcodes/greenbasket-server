@@ -1,15 +1,24 @@
 import { Router } from "express";
 
 import {
+  getAdminOverview,
   getCustomerOverview,
   getStoreManagerOverview,
 } from "../controllers/dashboard.controller.js";
 import {
+  requireAdmin,
   requireAuth,
   requireRoles,
 } from "../middlewares/auth.middleware.js";
 
 export const dashboardRouter: Router = Router();
+
+dashboardRouter.get(
+  "/dashboard/admin/overview",
+  requireAuth,
+  requireAdmin,
+  getAdminOverview,
+);
 
 dashboardRouter.get(
   "/dashboard/store-manager/overview",

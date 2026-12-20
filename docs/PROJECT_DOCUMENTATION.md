@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders, and store-manager and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -36,7 +36,7 @@ greenbasket-server/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
-│   │   ├── dashboard.controller.ts # Store Manager and Customer overview handlers
+│   │   ├── dashboard.controller.ts # Admin, Store Manager, and Customer overview handlers
 │   │   ├── order.controller.ts     # Order creation and Store Manager order API handlers
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
@@ -70,7 +70,7 @@ greenbasket-server/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
-│   │   ├── dashboard.routes.ts   # Store Manager and Customer overview API routes
+│   │   ├── dashboard.routes.ts   # Admin, Store Manager, and Customer overview API routes
 │   │   ├── order.routes.ts       # Customer order + Store Manager order API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   ├── store.routes.ts       # Store Management API routes
@@ -1538,6 +1538,90 @@ Verified with temporary Better Auth accounts, a temporary store, and temporary o
 - A second customer initially received all zeros, then received only their own 1 order after one was added; the first customer's counts and recent orders remained unchanged, confirming customer isolation.
 - A spoofed `?customerId=<other customer>` query returned `400`.
 - `ADMIN` and `STORE_MANAGER` requests returned `403`; unauthenticated and invalid-session requests returned `401`.
+- All temporary records were removed and database collection counts matched the pre-test baseline.
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+
+---
+
+## 15. Admin Dashboard Overview API
+
+### Root Cause
+
+`greenbasket-client` already requests `GET /api/dashboard/admin/overview`, but `greenbasket-server` had no matching route, controller, or MongoDB aggregation. Express returned `404`, so the Admin Dashboard could not display live marketplace statistics. The endpoint was missing rather than an existing aggregation being inaccurate.
+
+### Files Changed
+
+- `src/controllers/dashboard.controller.ts` — added admin role verification, user-role aggregation, store/product counts, global order statistics aggregation, successful-payment revenue aggregation, numeric defaults, and response serialization.
+- `src/routes/dashboard.routes.ts` — added the `ADMIN`-protected admin overview route using the existing `requireAuth` and `requireAdmin` middleware.
+- `docs/PROJECT_DOCUMENTATION.md` — documented the endpoint, response structure, aggregation logic, revenue rules, security, and test results.
+
+No frontend files, authentication architecture, existing collections, indexes, or unrelated APIs were changed.
+
+### Endpoint and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/dashboard/admin/overview` | `ADMIN` session | `200` with the eight live marketplace statistics |
+
+- The route runs `requireAuth` and then `requireAdmin`.
+- Missing, invalid, expired, or revoked sessions return `401` with `"Authentication is required."`.
+- `STORE_MANAGER` and `NORMAL_USER` accounts return `403` with `"Admin access is required."`.
+- Query parameters are rejected with `400`; the statistics are global and are never derived from client-supplied filters or identifiers.
+
+### Response Structure
+
+`GET /api/dashboard/admin/overview`
+
+```json
+{
+  "status": "success",
+  "data": {
+    "totalCustomers": 3,
+    "totalStoreManagers": 2,
+    "totalStores": 1,
+    "totalProducts": 2,
+    "totalOrders": 0,
+    "pendingOrders": 0,
+    "deliveredOrders": 0,
+    "totalRevenue": 0
+  }
+}
+```
+
+- All eight fields are always present and numeric. Collections with no matching records return `0`, never `null`, strings, mock values, or hardcoded data.
+- `totalRevenue` is rounded to two decimal places.
+- The frontend service already reads the `{ status, data }` envelope.
+
+### Aggregation and Query Logic
+
+| Field | Logic |
+| --- | --- |
+| `totalCustomers` | Count of `user` documents whose `role` is `NORMAL_USER` (active and inactive accounts) |
+| `totalStoreManagers` | Count of `user` documents whose `role` is `STORE_MANAGER` (active and inactive accounts) |
+| `totalStores` | Count of all documents in `stores` |
+| `totalProducts` | Count of all documents in `products` |
+| `totalOrders` | Count of all orders in `orders` |
+| `pendingOrders` | Orders whose `orderStatus` is exactly `PENDING` |
+| `deliveredOrders` | Orders whose `orderStatus` is exactly `DELIVERED` |
+| `totalRevenue` | Sum of successful payment amounts, rounded to two decimals |
+
+Revenue rules:
+
+- When `transactions` contains payment records, revenue is the sum of `amount` for transactions whose `paymentStatus` is exactly `PAID`. Pending, failed, and refunded transaction records contribute `0`.
+- Until payment integration writes transaction records, the endpoint falls back to successful order payment records: the sum of `totalPayable` for orders whose `paymentStatus` is `PAID` and whose `orderStatus` is not `CANCELLED`. Pending, failed, refunded, and cancelled orders do not contribute.
+- This fallback prevents revenue from always being `0` in the current application while keeping `transactions` authoritative once payment transaction records exist.
+- User-role counts use a MongoDB aggregation over the existing Better Auth `user` collection. Store/product counts use MongoDB count queries. Order and transaction statistics use MongoDB aggregation pipelines; no payment gateway or transaction-writing flow was added in this task.
+
+### Test Results
+
+Verified with temporary Better Auth accounts, a temporary store, product, orders, and transactions, all removed afterward:
+
+- Baseline with no orders/transactions returned numeric `0` for `totalOrders`, `pendingOrders`, `deliveredOrders`, and `totalRevenue`; the account, store, and product counts matched direct database queries.
+- Added 5 temporary orders (`PENDING`, `DELIVERED`, `SHIPPED`, `CANCELLED`, `DELIVERED`) increased `totalOrders` by `5`, `pendingOrders` by `1`, and `deliveredOrders` by `2`; temporary store/product records each increased their totals by `1`.
+- Order fallback revenue counted only the non-cancelled `PAID` order (`100.5`) and excluded pending, failed, refunded, and cancelled order payments.
+- Seeded transaction records (`PAID` `100.5`, `PAID` `49.5`, `PENDING`, `FAILED`, `REFUNDED`) produced `totalRevenue: 150`, confirming only successful transactions were summed.
+- `STORE_MANAGER` and `NORMAL_USER` returned `403`; unauthenticated and invalid-session requests returned `401`; an unexpected query parameter returned `400`.
 - All temporary records were removed and database collection counts matched the pre-test baseline.
 - `npx tsc --noEmit` — passed.
 - `npm run build` — passed.

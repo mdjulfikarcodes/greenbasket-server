@@ -1,16 +1,19 @@
 import type { RequestHandler, Response } from "express";
 import { ObjectId } from "mongodb";
 
+import { getDb } from "../config/db.js";
 import type { OrderStatus } from "../constants/domain.js";
 import {
   getOrdersCollection,
   getProductsCollection,
   getStoresCollection,
+  getTransactionsCollection,
 } from "../models/index.js";
 import type { StoreDocument } from "../types/store.types.js";
 import { HttpError, mapMongoError } from "../utils/http-error.js";
 import { assertNoQueryParameters } from "../validations/cart.validation.js";
 
+const AUTH_USER_COLLECTION = "user";
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 const LOW_STOCK_THRESHOLD = 10;
 const RECENT_ORDERS_LIMIT = 5;
@@ -54,6 +57,35 @@ interface RecentCustomerOrder {
   status: OrderStatus;
   total: number;
   createdAt: Date;
+}
+
+interface AuthUserDocument {
+  role?: string | null;
+}
+
+interface RoleAggregation {
+  _id: string;
+  count: number;
+}
+
+interface AdminOrderStats {
+  totalOrders: number;
+  pendingOrders: number;
+  deliveredOrders: number;
+  paidOrderRevenue: number;
+}
+
+interface AdminOrderStatsAggregation extends AdminOrderStats {
+  _id: null;
+}
+
+interface TransactionRevenueStats {
+  totalTransactions: number;
+  totalRevenue: number;
+}
+
+interface TransactionRevenueAggregation extends TransactionRevenueStats {
+  _id: null;
 }
 
 function getAuthenticatedStoreManagerId(response: Response): ObjectId {
@@ -194,6 +226,117 @@ function getAuthenticatedCustomerId(response: Response): ObjectId {
   }
 
   return userId;
+}
+
+function assertAuthenticatedAdmin(response: Response): void {
+  const user = response.locals.user as
+    | { role?: unknown }
+    | undefined;
+
+  if (!user) {
+    throw new HttpError(401, "Authentication is required.");
+  }
+
+  if (user.role !== "ADMIN") {
+    throw new HttpError(403, "Admin access is required.");
+  }
+}
+
+async function getRoleCounts(): Promise<{
+  totalCustomers: number;
+  totalStoreManagers: number;
+}> {
+  const roleStats = await getDb()
+    .collection<AuthUserDocument>(AUTH_USER_COLLECTION)
+    .aggregate<RoleAggregation>([
+      { $match: { role: { $in: ["NORMAL_USER", "STORE_MANAGER"] } } },
+      { $group: { _id: "$role", count: { $sum: 1 } } },
+    ])
+    .toArray();
+
+  let totalCustomers = 0;
+  let totalStoreManagers = 0;
+
+  for (const stat of roleStats) {
+    if (stat._id === "NORMAL_USER") {
+      totalCustomers = toFiniteNumber(stat.count);
+    } else if (stat._id === "STORE_MANAGER") {
+      totalStoreManagers = toFiniteNumber(stat.count);
+    }
+  }
+
+  return { totalCustomers, totalStoreManagers };
+}
+
+async function getAdminOrderStats(): Promise<AdminOrderStats> {
+  const [stats] = await getOrdersCollection()
+    .aggregate<AdminOrderStatsAggregation>([
+      {
+        $group: {
+          _id: null,
+          totalOrders: { $sum: 1 },
+          pendingOrders: {
+            $sum: {
+              $cond: [{ $eq: ["$orderStatus", "PENDING"] }, 1, 0],
+            },
+          },
+          deliveredOrders: {
+            $sum: {
+              $cond: [{ $eq: ["$orderStatus", "DELIVERED"] }, 1, 0],
+            },
+          },
+          paidOrderRevenue: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ["$paymentStatus", "PAID"] },
+                    { $ne: ["$orderStatus", "CANCELLED"] },
+                  ],
+                },
+                { $ifNull: ["$totalPayable", 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ])
+    .toArray();
+
+  return {
+    totalOrders: toFiniteNumber(stats?.totalOrders),
+    pendingOrders: toFiniteNumber(stats?.pendingOrders),
+    deliveredOrders: toFiniteNumber(stats?.deliveredOrders),
+    paidOrderRevenue: toFiniteNumber(stats?.paidOrderRevenue),
+  };
+}
+
+async function getTransactionRevenueStats(): Promise<TransactionRevenueStats> {
+  const [stats] = await getTransactionsCollection()
+    .aggregate<TransactionRevenueAggregation>([
+      {
+        $group: {
+          _id: null,
+          totalTransactions: { $sum: 1 },
+          totalRevenue: {
+            $sum: {
+              $cond: [
+                { $eq: ["$paymentStatus", "PAID"] },
+                { $ifNull: ["$amount", 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ])
+    .toArray();
+
+  return {
+    totalTransactions: toFiniteNumber(stats?.totalTransactions),
+    totalRevenue: toFiniteNumber(stats?.totalRevenue),
+  };
 }
 
 async function getCustomerOrderStats(
@@ -337,6 +480,54 @@ export const getCustomerOverview: RequestHandler = async (
         ...orderStats,
         recentOrdersCount: recentOrders.length,
         recentOrders,
+      },
+    });
+  } catch (error) {
+    next(mapMongoError(error));
+  }
+};
+
+export const getAdminOverview: RequestHandler = async (
+  request,
+  response,
+  next,
+) => {
+  try {
+    assertNoQueryParameters(request.query);
+    assertAuthenticatedAdmin(response);
+
+    const [
+      roleCounts,
+      totalStores,
+      totalProducts,
+      orderStats,
+      transactionStats,
+    ] = await Promise.all([
+      getRoleCounts(),
+      getStoresCollection().countDocuments(),
+      getProductsCollection().countDocuments(),
+      getAdminOrderStats(),
+      getTransactionRevenueStats(),
+    ]);
+
+    // Transactions are the payment ledger when present. Until payment
+    // integration writes transaction records, fall back to successful orders.
+    const totalRevenue =
+      transactionStats.totalTransactions > 0
+        ? transactionStats.totalRevenue
+        : orderStats.paidOrderRevenue;
+
+    response.status(200).json({
+      status: "success",
+      data: {
+        totalCustomers: roleCounts.totalCustomers,
+        totalStoreManagers: roleCounts.totalStoreManagers,
+        totalStores: toFiniteNumber(totalStores),
+        totalProducts: toFiniteNumber(totalProducts),
+        totalOrders: orderStats.totalOrders,
+        pendingOrders: orderStats.pendingOrders,
+        deliveredOrders: orderStats.deliveredOrders,
+        totalRevenue: roundCurrency(totalRevenue),
       },
     });
   } catch (error) {
