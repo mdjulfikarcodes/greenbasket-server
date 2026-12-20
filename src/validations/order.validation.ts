@@ -9,7 +9,8 @@ import {
 import { HttpError } from "../utils/http-error.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
-const CONTACT_NUMBER_PATTERN = /^[+0-9][0-9+\-().\s]{4,29}$/;
+const DELIVERY_CONTACT_NUMBER_PATTERN =
+  /^(?=.*\d)[+0-9(][0-9+\-(). ]{4,29}$/;
 
 const CREATE_ORDER_FIELDS = new Set(["deliveryInfo", "paymentMethod"]);
 const DELIVERY_INFO_FIELDS = new Set([
@@ -74,10 +75,10 @@ function parseRequiredString(
 function parseContactNumber(value: unknown): string {
   const contactNumber = parseRequiredString(value, "contactNumber", 30);
 
-  if (!CONTACT_NUMBER_PATTERN.test(contactNumber)) {
+  if (!DELIVERY_CONTACT_NUMBER_PATTERN.test(contactNumber)) {
     throw new HttpError(
       400,
-      "contactNumber must be a valid phone number of 5-30 characters using digits, spaces, +, -, parentheses, or dots.",
+      "contactNumber must be a valid phone number of 5-30 characters using digits, spaces, +, -, parentheses, or dots, and must contain at least one digit.",
     );
   }
 

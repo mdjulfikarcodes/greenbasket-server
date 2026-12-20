@@ -231,25 +231,36 @@ function collectRequestedItems(cart: CartDocument): Array<{
     { productId: ObjectId; quantity: number }
   >();
 
-  for (const item of cart.items) {
-    if (!(item.productId instanceof ObjectId)) {
+  for (const item of cart.items as unknown[]) {
+    if (typeof item !== "object" || item === null) {
+      throw new HttpError(400, "Cart contains an invalid item.");
+    }
+
+    const cartItem = item as Partial<CartDocument["items"][number]>;
+
+    if (!(cartItem.productId instanceof ObjectId)) {
       throw new HttpError(400, "Cart contains an invalid product reference.");
     }
 
-    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) {
+    if (
+      !Number.isSafeInteger(cartItem.quantity) ||
+      (cartItem.quantity as number) < 1
+    ) {
       throw new HttpError(400, "Cart contains an invalid item quantity.");
     }
 
-    const key = item.productId.toHexString();
+    const productId = cartItem.productId;
+    const quantity = cartItem.quantity as number;
+    const key = productId.toHexString();
     const existing = requestedByProduct.get(key);
-    const nextQuantity = (existing?.quantity ?? 0) + item.quantity;
+    const nextQuantity = (existing?.quantity ?? 0) + quantity;
 
     if (!Number.isSafeInteger(nextQuantity)) {
       throw new HttpError(400, "Cart contains an invalid item quantity.");
     }
 
     requestedByProduct.set(key, {
-      productId: item.productId,
+      productId,
       quantity: nextQuantity,
     });
   }
@@ -434,7 +445,15 @@ async function createOrderOperation(
   const carts = getCartsCollection();
   const cart = await carts.findOne({ customerId }, sessionOptions);
 
-  if (!cart || cart.items.length === 0) {
+  if (!cart) {
+    throw new HttpError(400, "Cart is empty.");
+  }
+
+  if (!Array.isArray(cart.items)) {
+    throw new HttpError(400, "Cart contains invalid items.");
+  }
+
+  if (cart.items.length === 0) {
     throw new HttpError(400, "Cart is empty.");
   }
 
@@ -537,7 +556,11 @@ async function createOrderOperation(
     discount,
     deliveryCharge,
     totalPayable,
-    deliveryInfo: input.deliveryInfo,
+    deliveryInfo: {
+      customerName: input.deliveryInfo.customerName,
+      contactNumber: input.deliveryInfo.contactNumber,
+      address: input.deliveryInfo.address,
+    },
     paymentMethod: input.paymentMethod,
     paymentStatus: "PENDING",
     orderStatus: "PENDING",

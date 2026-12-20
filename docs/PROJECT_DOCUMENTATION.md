@@ -24,6 +24,8 @@ greenbasket-server/
 ├── docs/
 │   └── PROJECT_DOCUMENTATION.md
 ├── tests/
+│   ├── checkout-delivery.test.ts # Checkout delivery validation, totals, snapshots, availability tests
+│   ├── customer-orders.test.ts   # Customer order list/detail/cancellation tests
 │   └── order-stock.test.ts       # Order stock decrement/restoration integration tests
 ├── src/
 │   ├── config/
@@ -104,6 +106,8 @@ greenbasket-server/
 | `npm run seed:categories` | Run the idempotent initial grocery category seed (explicit only; never run on server startup) |
 | `npm run update:category-images` | Safely update only the `imageUrl` of the existing initial categories to their royalty-free Unsplash images (repeatable) |
 | `npm run test:order-stock` | Run the order stock decrement/restoration integration tests against the configured DB and auth server |
+| `npm run test:customer-orders` | Run the customer order list/detail/cancellation integration tests against the configured DB and auth server |
+| `npm run test:checkout` | Run the checkout, delivery-information, totals, snapshot, and availability integration tests against the configured DB and auth server |
 
 The server loads `.env` from the `greenbasket-server` directory, validates required variables, connects to MongoDB, initializes the domain collections and indexes, and only then starts listening. The HTTP port comes from the optional `PORT` variable (default `5000`). Authentication endpoints are hosted by `greenbasket-client`, not by this server.
 
@@ -1114,7 +1118,7 @@ Request body:
 | --- | --- | --- | --- |
 | `deliveryInfo` | object | Yes | Must be a JSON object containing only the fields below |
 | `deliveryInfo.customerName` | string | Yes | Trimmed non-empty string, at most 150 characters |
-| `deliveryInfo.contactNumber` | string | Yes | Trimmed 5-30 characters matching digits, spaces, `+`, `-`, parentheses, or dots (the same phone pattern used by Store validation) |
+| `deliveryInfo.contactNumber` | string | Yes | Trimmed 5-30 characters starting with `+`, a digit, or `(`, using only digits, spaces, `+`, `-`, parentheses, or dots, and containing at least one digit; punctuation-only values and control/newline characters are rejected |
 | `deliveryInfo.address` | string | Yes | Trimmed non-empty string, at most 500 characters |
 | `paymentMethod` | string | Yes | Exactly `CASH_ON_DELIVERY` or `ONLINE_PAYMENT` from `PAYMENT_METHODS` |
 
@@ -1166,7 +1170,7 @@ Order fields set by creation:
 - `discount`: `0` in this step. Product-level discounts are already reflected in each item's effective `price` and therefore in `subtotal`; there is no coupon or order-level discount system here, so no separate amount is invented.
 - `deliveryCharge`: `0` in this step because no delivery-fee rule or configuration exists in the current project.
 - `totalPayable`: `subtotal - discount + deliveryCharge`, rounded to two decimal places (currently equal to `subtotal`).
-- `deliveryInfo`: validated customer name, contact number, and address from the request.
+- `deliveryInfo`: validated, trimmed customer name, contact number, and address copied into the order document as a creation-time snapshot. The order never reads delivery information from the customer's mutable Better Auth/profile record, so later profile changes do not alter existing orders.
 - `paymentMethod`: validated `CASH_ON_DELIVERY` or `ONLINE_PAYMENT`.
 - `paymentStatus`: always initially `PENDING`.
 - `orderStatus`: always initially `PENDING`.
@@ -1776,3 +1780,84 @@ Verified by `tests/customer-orders.test.ts` (`npm run test:customer-orders`) wit
 - `npx tsc --noEmit` — passed.
 - `npm run build` — passed.
 - Lint: no lint script/ESLint configuration exists in `greenbasket-server` (see `package.json`); `npm run lint` is unavailable.
+
+---
+
+## 17. Checkout and Delivery Address Support
+
+### Summary
+
+Checkout is handled by the existing authenticated order-creation endpoint `POST /api/orders`. The endpoint accepts customer delivery information, validates cart contents, product availability, and current stock, calculates all monetary values on the server, stores delivery and item snapshots, decrements stock, clears the cart, and returns the created order. No new collection, schema field, index, dependency, payment gateway, or checkout route was added.
+
+### Changed Files
+
+- `src/validations/order.validation.ts` — tightened delivery contact-number validation so it requires at least one digit, rejects punctuation-only values and newline/control characters, and allows an optional leading `(` in addition to `+` and digits while keeping the 5-30 character limit and allowed separators.
+- `src/controllers/order.controller.ts` — added explicit validation for malformed `carts.items`, validated each stored cart item as an object before checking product references and positive safe-integer quantities, and copied `deliveryInfo` into the new order as an independent snapshot object.
+- `tests/checkout-delivery.test.ts` *(new)* — integration coverage for checkout, delivery validation, server-side totals, snapshot immutability, stock, cart clearing, unavailable products, and cleanup.
+- `package.json` — added the `test:checkout` script.
+
+### Delivery Information Validation
+
+`deliveryInfo` is required and must be a JSON object containing only:
+
+| Field | Validation |
+| --- | --- |
+| `customerName` | Required string, trimmed, non-empty, at most 150 characters |
+| `contactNumber` | Required string, trimmed, 5-30 characters, starting with `+`, a digit, or `(`, using only digits, spaces, `+`, `-`, parentheses, or dots, and containing at least one digit |
+| `address` | Required string, trimmed, non-empty, at most 500 characters |
+
+Missing, blank, non-string, too-long, or incorrectly formatted values return `400` with the shared error envelope. Extra `deliveryInfo` fields and extra top-level fields, including client-supplied items, IDs, prices, stock, discounts, delivery charges, totals, payment status, or order status, return `400` and are never persisted. Query parameters on `POST /api/orders` return `400`.
+
+The validated values are copied into `orders.deliveryInfo` when the order is created. They are stored on the order document itself and are never re-read from the user/account profile, so changing a customer's profile later does not change any existing order's delivery snapshot. The response and all order detail/list endpoints continue returning this snapshot.
+
+### Cart, Product, and Stock Validation
+
+Before any stock decrement or order insert, order creation now explicitly validates that:
+
+1. The authenticated customer's cart exists and `cart.items` is an array (malformed cart data returns `400`).
+2. The cart is not empty (`400`, `"Cart is empty."`).
+3. Every stored cart item is an object with an `ObjectId` product reference and a positive safe-integer quantity; duplicate product references are aggregated before validation and decrementing.
+4. Every referenced product still exists (`404`, `"Product not found."`).
+5. Every product's store exists and is active (`404`, `"Product is not available because its store is inactive."`).
+6. All items belong to the same store (`409` for mixed-store carts).
+7. Current stock is available: zero/invalid stock returns `409` (`"Product is out of stock."`); requested quantity above available stock returns `409` with the available quantity.
+8. Each product's effective unit price (`discountedPrice` when present, otherwise `regularPrice`) is a finite positive number.
+
+All checks happen before the stock-decrement loop, and the subsequent conditional decrement (`stockQuantity >= quantity`) still protects against concurrent orders so stock cannot be reduced below zero.
+
+### Server-Side Totals and Persistence
+
+All monetary values are calculated only from current `products` data and stored cart quantities:
+
+- `items[].price`: current effective unit price at creation time, snapshotted into the order.
+- Item subtotal: `roundMoney(price * quantity)`.
+- `subtotal`: sum of item subtotals rounded to two decimal places.
+- `discount`: `0` (no coupon or order-level discount system exists yet).
+- `deliveryCharge`: `0` (no delivery-fee rule or configuration exists yet).
+- `totalPayable`: `roundMoney(subtotal - discount + deliveryCharge)`.
+
+The client cannot set or influence any of these values. Product name, image URL, unit, price, and quantity are also snapshotted into `items` so later product edits do not change historical orders.
+
+Order creation preserves the existing transaction/fallback flow: conditional stock decrements, order insertion with a generated unique `GB-YYYYMMDD-XXXXXXXX` order number, and cart clearing (`items: []`) execute in the shared `src/utils/mongo-transaction.ts` helper, with compensating stock restoration on standalone deployments that do not support transactions. `paymentStatus` is always initialized to `PENDING` for both `CASH_ON_DELIVERY` and `ONLINE_PAYMENT`; no payment status transition or gateway logic is added. Success returns `201` with the full order response including `deliveryInfo`, item snapshots, `subtotal`, `discount`, `deliveryCharge`, and `totalPayable`.
+
+### Test Results
+
+Verified with temporary Better Auth accounts, a temporary store, products, carts, and orders, all removed afterward with database collection counts matching the pre-test baseline:
+
+- `npm run test:checkout` — passed (6/6 tests and subtests):
+  - A valid `ONLINE_PAYMENT` checkout trimmed delivery strings, returned the stored delivery snapshot, calculated `79.99 * 2 + 45.5 * 3 = 296.48` server-side (`subtotal: 296.48`, `discount: 0`, `deliveryCharge: 0`, `totalPayable: 296.48`), generated an order number, decremented stock from 10 to 8 and 5 to 2, cleared the cart, and left `paymentStatus: "PENDING"` and `orderStatus: "PENDING"`.
+  - Updating the user profile's name, phone, and address afterward did not change the existing order's delivery snapshot returned by `GET /api/orders/:id`.
+  - A `CASH_ON_DELIVERY` checkout also remained `PENDING`, kept its own distinct delivery snapshot, and did not alter the earlier order.
+  - Missing/null/non-object/blank/non-string/overlong delivery fields, invalid phone values (too short, alphabetic, punctuation-only, newline-containing, too long), unexpected nested/top-level fields, invalid/missing payment methods, non-object bodies, and query parameters all returned `400` without creating an order or changing stock/cart.
+  - Out-of-stock, insufficient-stock, deleted-product, inactive-store, and empty-cart cases returned the expected `409`/`404`/`400` errors without creating orders or changing stock, and rejected carts retained their items.
+- `npm run test:order-stock` — passed (9/9), confirming Store Manager order, stock deduction, and cancellation behavior remain intact.
+- `npm run test:customer-orders` — passed (7/7), confirming customer list, detail, ownership, and cancellation APIs remain intact.
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+
+### Remaining Limitations
+
+- `discount` and `deliveryCharge` remain `0` because the project has no coupon/discount or delivery-fee rules; totals still follow `subtotal - discount + deliveryCharge`.
+- Mixed-store carts are rejected rather than split; the existing `Order` model references one store.
+- Payment gateway integration, callbacks, transaction records, and payment-status updates remain out of scope; order creation keeps payment status `PENDING`.
+- No lint script or ESLint configuration exists in `greenbasket-server`; lint could not be run.

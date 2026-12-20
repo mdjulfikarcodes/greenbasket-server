@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test:order-stock": "node --import tsx --test tests/order-stock.test.ts",
     "test:customer-orders": "node --import tsx --test tests/customer-orders.test.ts",
+    "test:checkout": "node --import tsx --test tests/checkout-delivery.test.ts",
     "seed:categories": "tsx src/scripts/seed-categories.ts",
     "update:category-images": "tsx src/scripts/update-category-images.ts"
   },
