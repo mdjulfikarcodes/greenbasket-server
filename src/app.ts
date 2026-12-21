@@ -6,6 +6,7 @@ import express, {
 
 import { env } from "./config/env.js";
 import { adminStoreManagerRouter } from "./routes/admin-store-manager.routes.js";
+import { adminTransactionRouter } from "./routes/admin-transaction.routes.js";
 import { cartRouter } from "./routes/cart.routes.js";
 import { categoryRouter } from "./routes/category.routes.js";
 import { dashboardRouter } from "./routes/dashboard.routes.js";
@@ -39,6 +40,7 @@ app.use("/api", healthRouter);
 app.use("/api", categoryRouter);
 app.use("/api", productRouter);
 app.use("/api", adminStoreManagerRouter);
+app.use("/api", adminTransactionRouter);
 app.use("/api", storeRouter);
 app.use("/api", cartRouter);
 app.use("/api", orderRouter);

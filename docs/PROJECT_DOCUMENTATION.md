@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, carts, orders including customer order history and cancellation, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, admin transaction management, carts, orders including customer order history and cancellation, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -24,6 +24,7 @@ greenbasket-server/
 ├── docs/
 │   └── PROJECT_DOCUMENTATION.md
 ├── tests/
+│   ├── admin-transactions.test.ts # Admin transaction list/filter/detail tests
 │   ├── checkout-delivery.test.ts # Checkout delivery validation, totals, snapshots, availability tests
 │   ├── customer-orders.test.ts   # Customer order list/detail/cancellation tests
 │   └── order-stock.test.ts       # Order stock decrement/restoration integration tests
@@ -36,6 +37,7 @@ greenbasket-server/
 │   │   └── domain.ts             # Payment/order constants and types
 │   ├── controllers/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
+│   │   ├── admin-transaction.controller.ts # Admin transaction list/detail handlers
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
 │   │   ├── dashboard.controller.ts # Admin, Store Manager, and Customer overview handlers
@@ -70,6 +72,7 @@ greenbasket-server/
 │   │   └── index.ts
 │   ├── routes/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
+│   │   ├── admin-transaction.routes.ts # Admin transaction API routes
 │   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
 │   │   ├── dashboard.routes.ts   # Admin, Store Manager, and Customer overview API routes
@@ -82,6 +85,7 @@ greenbasket-server/
 │   │   └── mongo-transaction.ts  # Transaction helper with standalone fallback
 │   ├── validations/
 │   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
+│   │   ├── admin-transaction.validation.ts # Admin transaction query and ID validation
 │   │   ├── cart.validation.ts     # Cart body, ID, and query validation
 │   │   ├── category.validation.ts # Category request validation
 │   │   ├── order.validation.ts    # Order creation, ID, status, and query validation
@@ -108,6 +112,7 @@ greenbasket-server/
 | `npm run test:order-stock` | Run the order stock decrement/restoration integration tests against the configured DB and auth server |
 | `npm run test:customer-orders` | Run the customer order list/detail/cancellation integration tests against the configured DB and auth server |
 | `npm run test:checkout` | Run the checkout, delivery-information, totals, snapshot, and availability integration tests against the configured DB and auth server |
+| `npm run test:admin-transactions` | Run the admin transaction list, filter, pagination, detail, role-guard, and cleanup integration tests against the configured DB and auth server |
 
 The server loads `.env` from the `greenbasket-server` directory, validates required variables, connects to MongoDB, initializes the domain collections and indexes, and only then starts listening. The HTTP port comes from the optional `PORT` variable (default `5000`). Authentication endpoints are hosted by `greenbasket-client`, not by this server.
 
@@ -1861,3 +1866,104 @@ Verified with temporary Better Auth accounts, a temporary store, products, carts
 - Mixed-store carts are rejected rather than split; the existing `Order` model references one store.
 - Payment gateway integration, callbacks, transaction records, and payment-status updates remain out of scope; order creation keeps payment status `PENDING`.
 - No lint script or ESLint configuration exists in `greenbasket-server`; lint could not be run.
+
+---
+
+## 18. Admin Manage Transactions API
+
+### Endpoints and Access
+
+| Method and Path | Access | Success |
+| --- | --- | --- |
+| `GET /api/admin/transactions` | `ADMIN` session | `200` paginated and filterable list of all transactions, newest first |
+| `GET /api/admin/transactions/:transactionId` | `ADMIN` session | `200` details for one transaction |
+
+- Every route runs `requireAuth` followed by `requireAdmin`. Missing, invalid, expired, or revoked sessions return `401` with `"Authentication is required."`; authenticated `NORMAL_USER` and `STORE_MANAGER` accounts return `403`.
+- The implementation reuses the existing `Transaction`/`TransactionDocument` types, `getTransactionsCollection()`, `getOrdersCollection()`, the read-only Better Auth `user` collection, `HttpError`, `mapMongoError`, `assertNoQueryParameters`, and existing pagination/error envelopes. No new collection, schema field, index, dependency, payment gateway, or transaction-writing logic was added.
+- Transaction documents are never created, updated, or deleted by these endpoints. `paymentStatus` is read as stored; no payment is marked successful or failed by this API.
+
+### Listing Transactions
+
+`GET /api/admin/transactions`
+
+Query parameters:
+
+| Parameter | Default | Rules |
+| --- | --- | --- |
+| `page` | `1` | Positive integer |
+| `limit` | `10` | Positive integer from `1` to `100` |
+| `paymentStatus` | none (all) | One of `PENDING`, `PAID`, `FAILED`, `REFUNDED` |
+
+- Unexpected query parameters, repeated parameters, invalid page/limit values, and invalid payment statuses return `400`.
+- Results are sorted by `{ transactionTime: -1, _id: 1 }` (newest transaction first) and use the existing `{ total, page, limit, totalPages }` pagination shape. An empty collection or filtered result returns `data: []` with `totalPages: 0` when `total` is zero; a page beyond the last returns `data: []` while preserving the actual `total` and `totalPages`.
+- Transaction data is joined read-only for display: `orders` supplies `orderNumber` (with the order's `deliveryInfo.customerName` as a name fallback), and the Better Auth `user` collection supplies `customerName` and `customerEmail`. Missing referenced records resolve to `null` without failing the list.
+
+Response:
+
+```json
+{
+  "status": "success",
+  "pagination": {
+    "total": 5,
+    "page": 1,
+    "limit": 2,
+    "totalPages": 3
+  },
+  "data": [
+    {
+      "_id": "6b27662f55eb6002ca34272a",
+      "transactionId": "TXN-20261201-0001",
+      "orderId": "6b27662f55eb6002ca34272b",
+      "orderNumber": "GB-20261201-A1B2C3D4",
+      "customerId": "6b25147e650b8d9093045790",
+      "customerName": "Ayesha Rahman",
+      "customerEmail": "ayesha@example.com",
+      "amount": 420,
+      "paymentMethod": "CASH_ON_DELIVERY",
+      "paymentStatus": "PAID",
+      "transactionTime": "2026-12-01T00:00:05.000Z",
+      "createdAt": "2026-12-01T00:00:05.000Z",
+      "updatedAt": "2026-12-01T00:00:05.000Z"
+    }
+  ]
+}
+```
+
+Each transaction includes `transactionId`, `orderNumber`, `customerName`, `customerEmail`, `amount`, `paymentStatus`, `paymentMethod`, and `transactionTime` (the transaction date), along with the order/customer references and timestamps needed by the admin dashboard.
+
+### Transaction Detail
+
+`GET /api/admin/transactions/:transactionId`
+
+- Resolves the stored transaction by its unique string `transactionId` (and, if that does not match and the value is a 24-character hex ObjectId, by the transaction document `_id`) and returns the same joined response shape shown above under `data`.
+- Missing records return `404` with `"Transaction not found."`.
+- Blank, control-character, or overlong transaction IDs return `400` with `"Invalid transaction ID."`.
+- Unexpected query parameters return `400`.
+- The endpoint performs read-only queries only.
+
+### Error Responses
+
+Errors use the existing `{ "status": "error", "message": "<reason>" }` envelope:
+
+| Status | Cases |
+| --- | --- |
+| `400` | Invalid `page`/`limit`/`paymentStatus` or unexpected/repeated query parameters; malformed transaction ID; unexpected query parameters on detail |
+| `401` | Missing, invalid, expired, or revoked session |
+| `403` | Authenticated `NORMAL_USER` or `STORE_MANAGER` calling admin-only routes |
+| `404` | Transaction ID does not match an existing transaction |
+| `500` | Unexpected server/database error; returns generic `"Internal server error."` |
+
+### Test Results
+
+Verified by `tests/admin-transactions.test.ts` (`npm run test:admin-transactions`) with temporary Better Auth accounts, temporary orders, and temporary transactions, all removed afterward:
+
+- Empty transaction collection returned `200` with `data: []` and `{ total: 0, page: 1, limit: 10, totalPages: 0 }`.
+- With 5 temporary transactions across 2 orders, `page=1&limit=2`, `page=2&limit=2`, `page=3&limit=2`, and an out-of-range page returned the expected newest-first ordering, counts, and pagination metadata.
+- List items included `transactionId`, joined `orderNumber`, `customerName`/`customerEmail`, `amount`, `paymentMethod`, `paymentStatus`, and `transactionTime`.
+- Each `paymentStatus` filter (`PENDING`, `PAID`, `FAILED`, `REFUNDED`) returned only matching transactions; combined status filtering with pagination worked.
+- Invalid list parameters (`page`, `limit`, unknown/case-mismatched `paymentStatus`, unexpected `customerId`, repeated parameters) returned `400`.
+- Detail returned the complete transaction record; invalid/overlong/blank/control-character IDs and unexpected detail query parameters returned `400`; an unknown transaction ID returned `404`.
+- `ADMIN` list and detail succeeded, `NORMAL_USER` and `STORE_MANAGER` requests returned `403`, and unauthenticated requests returned `401`.
+- Before/after snapshots confirmed the temporary transaction documents were unchanged by all read endpoints; cleanup restored all collection counts to the pre-test baseline.
+- Existing `npm run test:order-stock`, `npm run test:customer-orders`, and `npm run test:checkout` suites, plus `npx tsc --noEmit` and `npm run build`, passed.
+- Lint remains unavailable because no lint script or ESLint configuration exists in `greenbasket-server`.
