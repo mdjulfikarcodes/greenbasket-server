@@ -23,6 +23,7 @@ const PRODUCT_QUERY_FIELDS = new Set([
   "minPrice",
   "maxPrice",
   "availability",
+  "sort",
   "page",
   "limit",
 ]);
@@ -43,6 +44,8 @@ export type UpdateProductInput = Partial<CreateProductInput>;
 
 export type ProductAvailability = "in_stock" | "out_of_stock";
 
+export type ProductSort = "newest" | "price_asc" | "price_desc";
+
 export interface ProductListQuery {
   search?: string;
   categoryId?: ObjectId;
@@ -50,6 +53,7 @@ export interface ProductListQuery {
   minPrice?: number;
   maxPrice?: number;
   availability?: ProductAvailability;
+  sort: ProductSort;
   page: number;
   limit: number;
 }
@@ -442,6 +446,54 @@ function parseAvailability(
   );
 }
 
+function parseSort(value: string | undefined): ProductSort {
+  if (value === undefined) {
+    return "newest";
+  }
+
+  const normalizedValue = value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+
+  switch (normalizedValue) {
+    case "newest":
+    case "latest":
+    case "new":
+    case "recent":
+    case "created_at_desc":
+    case "createdat_desc":
+      return "newest";
+    case "price_asc":
+    case "priceasc":
+    case "price_ascending":
+    case "price_low_to_high":
+    case "pricelowtohigh":
+    case "price_low_high":
+    case "price_low":
+    case "low_to_high":
+    case "lowtohigh":
+    case "lowest_price":
+      return "price_asc";
+    case "price_desc":
+    case "pricedesc":
+    case "price_descending":
+    case "price_high_to_low":
+    case "pricehightolow":
+    case "price_high_low":
+    case "price_high":
+    case "high_to_low":
+    case "hightolow":
+    case "highest_price":
+      return "price_desc";
+    default:
+      throw new HttpError(
+        400,
+        "sort must be one of: newest, price_asc, price_desc.",
+      );
+  }
+}
+
 export function parseProductListQuery(query: unknown): ProductListQuery {
   if (!isRecord(query)) {
     throw new HttpError(400, "Invalid query parameters.");
@@ -509,6 +561,7 @@ export function parseProductListQuery(query: unknown): ProductListQuery {
   const availability = parseAvailability(
     readSingleQueryValue(query, "availability"),
   );
+  const sort = parseSort(readSingleQueryValue(query, "sort"));
   const page = parsePositiveIntegerQuery(
     readSingleQueryValue(query, "page"),
     "page",
@@ -521,7 +574,7 @@ export function parseProductListQuery(query: unknown): ProductListQuery {
     100,
   );
 
-  const parsedQuery: ProductListQuery = { page, limit };
+  const parsedQuery: ProductListQuery = { sort, page, limit };
 
   if (search !== undefined) {
     parsedQuery.search = search;

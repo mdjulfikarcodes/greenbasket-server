@@ -428,7 +428,7 @@ test("checkout and delivery address support", async (t) => {
 
   try {
     await t.test(
-      "valid checkout trims delivery info, calculates totals, decrements stock, and clears cart",
+      "valid online payment checkout trims delivery info, calculates totals, decrements stock, and preserves cart",
       async () => {
         await addCartItem(customer.cookie, productA, 2);
         await addCartItem(customer.cookie, productB, 3);
@@ -509,15 +509,42 @@ test("checkout and delivery address support", async (t) => {
           cookie: customer.cookie,
         });
         assert.equal(cart.status, 200, cart.text);
-        assert.deepEqual(cart.body.data.items, []);
-        assert.equal(cart.body.data.totalQuantity, 0);
-        assert.equal(cart.body.data.subtotal, 0);
+        assert.equal(cart.body.data.items.length, 2);
+        const cartItemA = cart.body.data.items.find(
+          (item: any) => item.productId === productA.toHexString(),
+        );
+        const cartItemB = cart.body.data.items.find(
+          (item: any) => item.productId === productB.toHexString(),
+        );
+        assert.ok(cartItemA, "Expected product A to remain in the cart");
+        assert.ok(cartItemB, "Expected product B to remain in the cart");
+        assert.equal(cartItemA.quantity, 2);
+        assert.equal(cartItemB.quantity, 3);
+        assert.equal(cart.body.data.totalQuantity, 5);
+        assert.equal(cart.body.data.subtotal, 296.48);
 
         const storedCart = await db
           .collection("carts")
           .findOne<Record<string, any>>({ customerId: customer.id });
         assert.ok(storedCart, "Expected cart document to remain stored");
-        assert.deepEqual(storedCart.items, []);
+        assert.equal(storedCart.items.length, 2);
+        const storedItemA = storedCart.items.find(
+          (item: any) =>
+            item.productId instanceof ObjectId &&
+            item.productId.equals(productA),
+        );
+        const storedItemB = storedCart.items.find(
+          (item: any) =>
+            item.productId instanceof ObjectId &&
+            item.productId.equals(productB),
+        );
+        assert.ok(storedItemA, "Expected product A in the stored cart");
+        assert.ok(storedItemB, "Expected product B in the stored cart");
+        assert.equal(storedItemA.quantity, 2);
+        assert.equal(storedItemB.quantity, 3);
+
+        await removeCartItem(customer.cookie, productA);
+        await removeCartItem(customer.cookie, productB);
       },
     );
 
@@ -552,7 +579,7 @@ test("checkout and delivery address support", async (t) => {
     );
 
     await t.test(
-      "cash on delivery order stays PENDING and keeps its own delivery snapshot",
+      "cash on delivery order stays PENDING, keeps its own delivery snapshot, and clears cart",
       async () => {
         await addCartItem(customer.cookie, productB, 1);
 
@@ -584,6 +611,20 @@ test("checkout and delivery address support", async (t) => {
         assert.equal(order.deliveryCharge, 0);
         assert.equal(order.totalPayable, 45.5);
         assert.equal(await getProductStock(productB), 1);
+
+        const cart = await apiRequest("GET", "/cart", {
+          cookie: customer.cookie,
+        });
+        assert.equal(cart.status, 200, cart.text);
+        assert.deepEqual(cart.body.data.items, []);
+        assert.equal(cart.body.data.totalQuantity, 0);
+        assert.equal(cart.body.data.subtotal, 0);
+
+        const storedCart = await db
+          .collection("carts")
+          .findOne<Record<string, any>>({ customerId: customer.id });
+        assert.ok(storedCart, "Expected cart document to remain stored");
+        assert.deepEqual(storedCart.items, []);
 
         const firstOrder = await apiRequest("GET", `/orders/${firstOrderId}`, {
           cookie: customer.cookie,

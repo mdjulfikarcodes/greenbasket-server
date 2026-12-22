@@ -2,7 +2,7 @@
 
 ## 1. Backend Setup
 
-`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, admin transaction management, carts, orders including customer order history and cancellation, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
+`greenbasket-server` is the Express.js + TypeScript backend for GreenBasket. It provides MongoDB-backed domain APIs (categories, products, stores, admin store-manager management, admin transaction management, carts, orders including customer order history and cancellation, SSLCommerz payment initialization and verified payment callbacks/IPN, and admin, store-manager, and customer dashboard overview statistics), the health check, and secure server-side verification of Better Auth sessions issued by the frontend-hosted auth server in `greenbasket-client`.
 
 ### Technology Stack
 
@@ -27,11 +27,15 @@ greenbasket-server/
 │   ├── admin-transactions.test.ts # Admin transaction list/filter/detail tests
 │   ├── checkout-delivery.test.ts # Checkout delivery validation, totals, snapshots, availability tests
 │   ├── customer-orders.test.ts   # Customer order list/detail/cancellation tests
-│   └── order-stock.test.ts       # Order stock decrement/restoration integration tests
+│   ├── order-stock.test.ts       # Order stock decrement/restoration integration tests
+│   ├── payment-callbacks.test.ts # Verified SSLCommerz callback/IPN and settlement tests
+│   ├── payment-init.test.ts      # SSLCommerz payment initialization integration tests
+│   └── product-search.test.ts    # Product search, filter, sort, and pagination integration tests
 ├── src/
 │   ├── config/
 │   │   ├── db.ts                 # Reusable MongoDB connection
-│   │   └── env.ts                # Loads and validates environment variables
+│   │   ├── env.ts                # Loads and validates environment variables
+│   │   └── sslcommerz.ts         # Validated SSLCommerz provider and endpoints
 │   ├── constants/
 │   │   ├── collections.ts        # Domain collection names
 │   │   └── domain.ts             # Payment/order constants and types
@@ -42,10 +46,14 @@ greenbasket-server/
 │   │   ├── category.controller.ts  # Category API handlers
 │   │   ├── dashboard.controller.ts # Admin, Store Manager, and Customer overview handlers
 │   │   ├── order.controller.ts     # Customer order + Store Manager order API handlers
+│   │   ├── payment-callback.controller.ts # Public verified payment callback/IPN handlers
+│   │   ├── payment.controller.ts   # Payment initialization handler
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
 │   ├── lib/
-│   │   └── session-verifier.ts   # Trusted frontend-hosted session verification
+│   │   ├── payment-settlement.ts # Payment verification settlement and idempotency
+│   │   ├── session-verifier.ts   # Trusted frontend-hosted session verification
+│   │   └── sslcommerz-client.ts  # SSLCommerz session/validation/status HTTP client
 │   ├── middlewares/
 │   │   └── auth.middleware.ts    # Trusted session + role guards
 │   ├── models/
@@ -79,16 +87,19 @@ greenbasket-server/
 │   │   ├── order.routes.ts       # Customer order + Store Manager order API routes
 │   │   ├── product.routes.ts     # Product API routes
 │   │   ├── store.routes.ts       # Store Management API routes
+│   │   ├── payment.routes.ts     # Payment initialization and public callback/IPN routes
 │   │   └── health.routes.ts      # GET /api/health
 │   ├── utils/
 │   │   ├── http-error.ts         # HTTP error + safe MongoDB error mapping
-│   │   └── mongo-transaction.ts  # Transaction helper with standalone fallback
+│   │   ├── mongo-transaction.ts  # Transaction helper with standalone fallback
+│   │   └── order-stock.ts        # Shared order stock restoration helpers
 │   ├── validations/
 │   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
 │   │   ├── admin-transaction.validation.ts # Admin transaction query and ID validation
 │   │   ├── cart.validation.ts     # Cart body, ID, and query validation
 │   │   ├── category.validation.ts # Category request validation
 │   │   ├── order.validation.ts    # Order creation, ID, status, and query validation
+│   │   ├── payment.validation.ts  # Payment init and callback/IPN payload validation
 │   │   ├── product.validation.ts  # Product body/query validation
 │   │   └── store.validation.ts    # Store body, ID, and query validation
 │   ├── app.ts                    # Express app, CORS, JSON parsing, business routes
@@ -113,6 +124,9 @@ greenbasket-server/
 | `npm run test:customer-orders` | Run the customer order list/detail/cancellation integration tests against the configured DB and auth server |
 | `npm run test:checkout` | Run the checkout, delivery-information, totals, snapshot, and availability integration tests against the configured DB and auth server |
 | `npm run test:admin-transactions` | Run the admin transaction list, filter, pagination, detail, role-guard, and cleanup integration tests against the configured DB and auth server |
+| `npm run test:payments` | Run the SSLCommerz payment initialization integration tests (mocked SSLCommerz network) against the configured DB and auth server |
+| `npm run test:payment-callbacks` | Run the SSLCommerz success/fail/cancel/IPN verification, settlement, idempotency, and stock/cart integration tests (mocked SSLCommerz network) against the configured DB |
+| `npm run test:products` | Run the product keyword search, filters, sorting, pagination, validation, backward-compatibility, and cleanup integration tests against the configured DB |
 
 The server loads `.env` from the `greenbasket-server` directory, validates required variables, connects to MongoDB, initializes the domain collections and indexes, and only then starts listening. The HTTP port comes from the optional `PORT` variable (default `5000`). Authentication endpoints are hosted by `greenbasket-client`, not by this server.
 
@@ -140,7 +154,7 @@ Implemented in `src/config/db.ts` using `MongoClient` from the native `mongodb` 
 - The database name is taken from the path in `MONGODB_URI` (for example `mongodb://host:27017/greenbasket`). If the URI has no database name (common with MongoDB Atlas SRV URIs), the server uses the `greenbasket` database.
 - Connection failures throw a clear error with any URI credentials redacted; `server.ts` logs the failure and exits instead of starting a broken server.
 - `closeDatabaseConnection()` closes the client during `SIGINT`/`SIGTERM` shutdown.
-- Order creation uses `src/utils/mongo-transaction.ts` to run conditional stock decrements, the order insert, and the cart-clearing update inside a MongoDB transaction on replica-set/mongos deployments (including the current Atlas deployment). Eligible order cancellation uses the same helper to update the order and restore stock atomically on transaction-supported deployments. Standalone deployments that do not support transactions fall back to a best-effort compensating sequence.
+- Order creation uses `src/utils/mongo-transaction.ts` to run conditional stock decrements, the order insert, and (for `CASH_ON_DELIVERY` only) the cart-clearing update inside a MongoDB transaction on replica-set/mongos deployments (including the current Atlas deployment). `ONLINE_PAYMENT` orders keep the cart until a verified payment-success callback settles the payment and clears the ordered quantities (§21). Eligible order cancellation uses the same helper to update the order and restore stock atomically on transaction-supported deployments. Standalone deployments that do not support transactions fall back to a best-effort compensating sequence.
 - The Better Auth MongoDB adapter shares the same client and database, with `transaction: false` so standalone MongoDB deployments work without replica-set transaction support.
 
 ---
@@ -170,7 +184,7 @@ Domain documents are modeled with TypeScript interfaces in `src/types/`, collect
 | `products` | `Product` | `productName`, `description`, `imageUrl`, `categoryId`, `storeId`, `storeManagerId`, `regularPrice`, `discountedPrice?`, `unit`, `stockQuantity`, `createdAt`, `updatedAt` |
 | `carts` | `Cart` | `customerId`, `items: CartItem[]` (`productId`, `quantity`), `createdAt`, `updatedAt` |
 | `orders` | `Order` | `orderNumber`, `customerId`, `storeId`, `storeManagerId`, `items: OrderItem[]` (`productId`, `name`, `imageUrl`, `price`, `unit`, `quantity`), `subtotal`, `discount`, `deliveryCharge`, `totalPayable`, `deliveryInfo` (`customerName`, `contactNumber`, `address`), `paymentMethod`, `paymentStatus`, `orderStatus`, `createdAt`, `updatedAt` |
-| `transactions` | `Transaction` | `transactionId`, `orderId`, `customerId`, `amount`, `paymentMethod`, `paymentStatus`, `transactionTime`, `createdAt`, `updatedAt` |
+| `transactions` | `Transaction` | `transactionId`, `orderId`, `customerId`, `amount`, `paymentMethod`, `paymentStatus`, `transactionTime`, `gatewayPageUrl?`, `gatewaySessionKey?`, `failureReason?`, `valId?`, `bankTranId?`, `gatewayPaymentTime?`, `riskLevel?`, `gatewayStatus?`, `verificationStatus?`, `verifiedAmount?`, `verifiedCurrency?`, `verifiedAt?`, `createdAt`, `updatedAt` |
 
 Field notes:
 
@@ -192,7 +206,7 @@ Index definitions are exported by each model and applied by `initializeDatabaseC
 | `products` | `products_category_id_idx` | `{ categoryId: 1 }` | Products by category only |
 | `products` | `products_store_manager_id_idx` | `{ storeManagerId: 1 }` | Products by store manager |
 | `products` | `products_product_name_idx` | `{ productName: 1 }` | Exact/prefix product name lookup |
-| `products` | `products_search_text_idx` | `{ productName: "text", description: "text" }` | Full-text product search (`productName` weight `10`, `description` weight `1`) |
+| `products` | `products_search_text_idx` | `{ productName: "text", description: "text" }` | Existing full-text product index (`productName` weight `10`, `description` weight `1`); retained for schema compatibility while list keyword search now filters `productName` with an escaped case-insensitive regex |
 | `carts` | `carts_customer_id_unique_idx` | `{ customerId: 1 }` | Unique: one cart per customer |
 | `carts` | `carts_items_product_id_idx` | `{ "items.productId": 1 }` | Carts referencing a product |
 | `orders` | `orders_order_number_unique_idx` | `{ orderNumber: 1 }` | Unique: order number lookup |
@@ -202,9 +216,10 @@ Index definitions are exported by each model and applied by `initializeDatabaseC
 | `orders` | `orders_store_manager_created_at_idx` | `{ storeManagerId: 1, createdAt: -1 }` | Store manager order history |
 | `transactions` | `transactions_transaction_id_unique_idx` | `{ transactionId: 1 }` | Unique: transaction ID lookup |
 | `transactions` | `transactions_order_id_idx` | `{ orderId: 1 }` | Transactions for an order |
+| `transactions` | `transactions_order_pending_unique_idx` | `{ orderId: 1 }` | Unique partial index (`partialFilterExpression: { paymentStatus: "PENDING" }`): at most one pending payment attempt per order |
 | `transactions` | `transactions_customer_time_idx` | `{ customerId: 1, transactionTime: -1 }` | Customer transactions ordered by time |
 
-Unique indexes are used only where uniqueness is required: `carts.customerId`, `orders.orderNumber`, and `transactions.transactionId`.
+Unique indexes are used only where uniqueness is required: `carts.customerId`, `orders.orderNumber`, `transactions.transactionId`, and the partial one-pending-transaction-per-order index `transactions_order_pending_unique_idx`.
 
 ### Collection Access
 
@@ -343,6 +358,10 @@ The backend reads its configuration from the existing `greenbasket-server/.env` 
 | `CLIENT_URL` | Yes | Frontend origin allowed by CORS, e.g. `http://localhost:3000`; also the default auth-server URL when `AUTH_SERVER_URL` is unset. |
 | `AUTH_SERVER_URL` | No | Base URL of the frontend-hosted Better Auth server used for trusted server-to-server session verification. Defaults to `CLIENT_URL`; must be a trusted `http(s)` URL (for example `http://localhost:3000` locally or an internal service URL in production). |
 | `PORT` | No | HTTP port for this backend; defaults to `5000`. |
+| `SERVER_URL` | No | Public backend base URL intended for payment callback URLs (e.g. `https://api.example.com`). Validated as an `http(s)` URL with trailing slashes removed; defaults to `http://localhost:${PORT}` for local development. Must use `https://` when `SSLCOMMERZ_STORE_IS_LIVE=true`. |
+| `SSLCOMMERZ_STORE_ID` | Yes | SSLCommerz merchant/store ID. Server-side only; validated as 1-128 characters using letters, digits, dots, underscores, or hyphens. Errors never echo the value. |
+| `SSLCOMMERZ_STORE_PASS` | Yes | SSLCommerz store password. Server-side only; validated as 1-512 characters without control characters. Errors never echo the value. |
+| `SSLCOMMERZ_STORE_IS_LIVE` | No | Mode flag. Defaults to Sandbox when unset/blank or `false`; Live is enabled only when explicitly set to `true` (case-insensitive). Malformed input is rejected with a safe error that does not echo the value. |
 
 Removed from the backend environment in Step 4 (names only, no longer read or required by `greenbasket-server`): `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`; legacy `NODE_ENV` cookie-mode handling in `src/config/env.ts` was also removed. `greenbasket-client/.env` was not modified and the frontend remains responsible for its Better Auth secrets and OAuth variables.
 
@@ -593,20 +612,21 @@ Protected routes run `requireAuth` followed by `requireRoles("ADMIN", "STORE_MAN
 
 | Parameter | Type | Default | Validation and Behavior |
 | --- | --- | --- | --- |
-| `search` | string | none | Trimmed; non-empty when provided; maximum 200 characters. Searches product names and descriptions using MongoDB `$text` with the existing `products_search_text_idx` index (`productName` weight `10`, `description` weight `1`). |
+| `search` | string | none | Trimmed; non-empty when provided; maximum 200 characters. Case-insensitive keyword search by `productName` only using an escaped MongoDB `$regex` (no description matching, no regex-injection interpretation). |
 | `categoryId` | ObjectId string | none | Valid 24-character hexadecimal ObjectId (`400` otherwise). Filters products by category. |
 | `storeId` | ObjectId string | none | Valid 24-character hexadecimal ObjectId (`400` otherwise). Filters products by store. Inactive stores never return public products. |
 | `minPrice` | number | none | Non-negative number; filters by effective price (`discountedPrice` when present, otherwise `regularPrice`) using MongoDB `$expr`. |
 | `maxPrice` | number | none | Non-negative number; filters by effective price. If both price bounds are given, `minPrice` must not exceed `maxPrice` (`400` otherwise). |
 | `availability` | string | none | Accepts `in_stock` or `available` (`stockQuantity > 0`) and `out_of_stock` or `unavailable` (`stockQuantity === 0`). Any other value returns `400`. |
+| `sort` | string | `newest` | `newest` (`createdAt` descending, `_id` ascending tie-breaker), `price_asc` (effective price low to high, `_id` ascending tie-breaker), or `price_desc` (effective price high to low, `_id` ascending tie-breaker). Case-insensitive; common aliases such as `latest`, `price-low-to-high`, and `price-high-to-low` are accepted. Any other value returns `400`. |
 | `page` | integer | `1` | Positive integer; invalid values return `400`. |
 | `limit` | integer | `10` | Positive integer between `1` and `100`; invalid values return `400`. |
 
-- All supported filters combine with AND.
-- Unknown query parameters, repeated multi-value parameters, empty search values, malformed numbers, and invalid availability values return `400`.
-- Filtering uses MongoDB queries (`countDocuments`, `find`, `$text`, `$expr`, and existing indexes) rather than loading all products into memory.
+- All supported filters combine with AND, and sorting/pagination apply to the filtered result set.
+- Unknown query parameters, repeated multi-value parameters, empty search values, malformed numbers, invalid availability values, and invalid sort values return `400`.
+- Filtering, counting, sorting, and pagination use MongoDB queries (`countDocuments`, `find`, aggregation `$match`/`$addFields`/`$sort`/`$skip`/`$limit`, `$regex`, `$expr`, and existing indexes) rather than loading all products into memory. Price sorting computes the effective price in the aggregation pipeline and removes the temporary sort field before populating `category` and `store`.
 - Public listings and details exclude products whose store is missing or has `isActive: false`. A public detail request for an inactive-store product returns `404` to avoid exposing it.
-- Listing order is consistent: newest first by `createdAt` descending, then `_id` ascending as a tie-breaker.
+- Listing order defaults to newest first by `createdAt` descending, then `_id` ascending as a tie-breaker (backward-compatible existing behavior).
 - List items include the product fields plus populated `category` and `store` documents; the single-product detail endpoint returns the same populated shape.
 
 ### Pagination Response Structure
@@ -662,11 +682,26 @@ Errors use the shared `{ "status": "error", "message": "<reason>" }` envelope:
 
 | Status | Cases |
 | --- | --- |
-| `400` | Invalid product/category/store ObjectId; non-object body; missing, blank, non-string, or too-long fields; invalid `imageUrl`; invalid prices or stock quantity; `discountedPrice` not lower than `regularPrice`; unexpected body fields; empty `PATCH`; invalid/unknown query parameters; empty or oversized search |
+| `400` | Invalid product/category/store ObjectId; non-object body; missing, blank, non-string, or too-long fields; invalid `imageUrl`; invalid prices or stock quantity; `discountedPrice` not lower than `regularPrice`; unexpected body fields; empty `PATCH`; invalid/unknown query parameters; empty or oversized search; invalid `minPrice`/`maxPrice` bounds; invalid availability; invalid `sort` |
 | `401` | Missing or invalid session on a protected product route |
 | `403` | Authenticated role is not `ADMIN` or `STORE_MANAGER`; `STORE_MANAGER` has no assigned store; `STORE_MANAGER` attempts to create for, update, delete, or move a product outside the assigned store |
 | `404` | Valid ObjectId does not match a product, category, or store; public detail for a product belonging to an inactive or missing store |
 | `500` | Unexpected server/database error; returns the generic `"Internal server error."` message without exposing stack traces, MongoDB internals, or credentials |
+
+### Product Search, Filtering, Sorting, and Pagination Test Results
+
+Verified by `tests/product-search.test.ts` (`npm run test:products`) with temporary category, active/inactive store, and product fixtures, all removed afterward with collection counts restored to the pre-test baseline:
+
+- Default listing without `search`/`sort` preserved newest-first order, pagination defaults (`page: 1`, `limit: 10`), populated `category`/`store` documents, and excluded inactive-store products; `categoryId` filtering returned only the matching category.
+- `search=apple` matched product names case-insensitively and excluded a product whose description contained "apple"; regex metacharacters were escaped safely and returned an empty `200` result rather than an error.
+- `minPrice` and `maxPrice` filtered inclusively by effective price (`discountedPrice` when present, otherwise `regularPrice`); a range that would include a product's regular price but excludes its discounted effective price returned no match.
+- `availability` returned in-stock and out-of-stock products accurately, including the `available`/`unavailable` aliases.
+- `sort=newest`, `sort=price_asc`, and `sort=price_desc` (plus `price-low-to-high`/`price-high-to-low` aliases) returned the expected order; price sorting used effective price and did not leak a temporary sort field in responses.
+- Combined `search` + `categoryId` + `availability` + `minPrice` + `maxPrice` + `sort` filters returned only the intersection; combinations with no matches returned `total: 0`, `totalPages: 0`, and `data: []`.
+- `page`/`limit` returned accurate `total`, `page`, `limit`, and `totalPages` for newest and price-sorted results, including search pagination and out-of-range pages returning `data: []` with unchanged totals.
+- Empty search/filter results and inactive-store filtering returned `200` with zero totals; malformed `search`, `categoryId`, `storeId`, `minPrice`, `maxPrice`, `availability`, `sort`, `page`, `limit`, repeated parameters, and unknown parameters returned `400` error envelopes.
+- Public `GET` access remained unchanged, while unauthenticated protected product writes still returned `401`.
+- `npm run typecheck`, `npm run build`, and the new `npm run test:products` suite passed.
 
 ### Product Image Handling
 
@@ -1155,13 +1190,13 @@ Creation flow:
 6. Validate current stock: out-of-stock returns `409` (`"Product is out of stock."`); requested quantity above stock returns `409` (`"Insufficient stock for \"<product name>\". Only <n> unit(s) available."`).
 7. Validate current effective product pricing: `discountedPrice` when present, otherwise `regularPrice`, must be a finite positive number.
 8. Snapshot each ordered product into the order's `items` array and calculate totals server-side.
-9. Conditionally decrement each ordered product's `stockQuantity` by its ordered quantity (`stockQuantity >= quantity` guard with an atomic `$inc`), generate a unique order number, insert the `orders` document, and clear the cart. These writes run in one MongoDB transaction on replica-set/mongos deployments; see Transaction and Consistency below.
-10. Return `201` with the created order. The stored cart document is retained with `items: []` and an updated `updatedAt`, consistent with removing the last cart item through the Cart API.
+9. Conditionally decrement each ordered product's `stockQuantity` by its ordered quantity (`stockQuantity >= quantity` guard with an atomic `$inc`), generate a unique order number, insert the `orders` document, and clear the cart only when `paymentMethod` is `CASH_ON_DELIVERY`. These writes run in one MongoDB transaction on replica-set/mongos deployments; see Transaction and Consistency below.
+10. Return `201` with the created order. For `CASH_ON_DELIVERY`, the stored cart document is cleared with `items: []` and an updated `updatedAt`. For `ONLINE_PAYMENT`, stock is reserved at order placement but the cart is left untouched until a verified payment-success callback step; payment initialization itself never clears the cart.
 
 Stock behavior during creation:
 
 - Each ordered product's stock is reduced with a conditional atomic update that only matches while current `stockQuantity` is at least the ordered quantity. The update also sets the product's `updatedAt`.
-- Because validation, conditional stock decrement, order insertion, and cart clearing are in the same transaction on supported deployments, a failure at any point leaves stock, orders, and the cart unchanged. A concurrent order for the same product can cause a transaction retry/revalidation or a `409` insufficient-stock response; stock cannot be reduced below zero.
+- Because validation, conditional stock decrement, order insertion, and (for COD) cart clearing are in the same transaction on supported deployments, a failure at any point leaves stock, orders, and the cart unchanged. A concurrent order for the same product can cause a transaction retry/revalidation or a `409` insufficient-stock response; stock cannot be reduced below zero.
 - On standalone deployments without transactions, the fallback tracks successful decrements and restores them on failure while removing any inserted order, with no cart clearing on failure.
 
 Order fields set by creation:
@@ -1286,17 +1321,17 @@ Request body:
 
 - Order creation sets `paymentStatus` to `PENDING` for both `CASH_ON_DELIVERY` and `ONLINE_PAYMENT`. It does not mark either method as paid at placement.
 - Status updates never modify `paymentStatus`. In particular, transitioning to `DELIVERED` does not mark `ONLINE_PAYMENT` or `CASH_ON_DELIVERY` orders as `PAID`, and transitioning to `CANCELLED` does not invent `FAILED`/`REFUNDED` payment or refund behavior.
-- No payment gateway integration, SSLCommerz/Stripe callback route, webhook verification, transaction record creation, or payment status transition API is implemented in this step. Nothing writes to the `transactions` collection, and no fake transaction ID is generated.
-- The assignment mentions future payment callbacks and payment-status updates, but the exact gateway contract, callback verification, COD collection confirmation, and refund rules are not defined in this step. Those behaviors are intentionally left for a separate payment integration task rather than guessed here.
+- Order creation itself still performs no gateway call, transaction write, or payment-status transition. Payment initialization (`POST /api/payments/init`) is documented separately in §20; verified SSLCommerz success/fail/cancel/IPN callbacks and payment-status settlement (`PAID`/`FAILED`) are documented in §21. COD collection confirmation, refund workflows, and manual-review release tooling remain out of scope.
 
 ### Transaction and Consistency Behavior
 
-- On MongoDB replica sets and mongos deployments (the current Atlas cluster), order creation executes conditional stock decrements, order insertion, and the cart-clearing update in one transaction through `src/utils/mongo-transaction.ts`. Any validation error, stock update failure, insert failure, or cart update failure aborts the transaction, so no order is left behind, no stock remains partially decremented, and the cart is not cleared.
+- On MongoDB replica sets and mongos deployments (the current Atlas cluster), order creation executes conditional stock decrements, order insertion, and (for `CASH_ON_DELIVERY` only) the cart-clearing update in one transaction through `src/utils/mongo-transaction.ts`. Any validation error, stock update failure, insert failure, or COD cart update failure aborts the transaction, so no order is left behind, no stock remains partially decremented, and the cart is not cleared.
 - Stock decrement updates are conditional (`{ _id, stockQuantity: { $gte: quantity } }` with `$inc: { stockQuantity: -quantity }`). This prevents concurrent orders from reducing stock below zero; MongoDB transaction conflicts are retried by the driver, and the retried operation re-reads current stock and validates again. A losing request receives `409` and leaves no partial writes.
 - Eligible cancellation executes the conditional `orderStatus -> CANCELLED` update and stock restoration `$inc` updates in one transaction. If any restoration update fails, the transaction aborts and the order remains in its previous status with stock unchanged. The status guard (`orderStatus: previousStatus`) ensures only one cancellation/restoration can win.
-- The transaction helper catches the standalone “transactions not supported” error and runs the same operation without a transaction. For creation, the fallback conditionally decrements stock while tracking successful adjustments; on any failure it deletes an inserted order (if any) and restores previously decremented stock on a best-effort basis before returning the error, and it only clears the cart after a successful insert. On supported deployments the transaction guarantees atomicity.
-- The cart update filters on the cart `_id`, authenticated `customerId`, and the `updatedAt` value read during the operation. If the cart changes concurrently, the update matches zero documents and returns `409` with `"Cart changed while placing the order. Please try again."`, preventing a stale checkout from clearing newer cart contents.
-- Rejected order creation attempts leave the cart and stock unchanged and create no order. The cart is cleared only after successful stock decrement and order insertion within the same atomic operation.
+- The transaction helper catches the standalone "transactions not supported" error and runs the same operation without a transaction. For creation, the fallback conditionally decrements stock while tracking successful adjustments; on any failure it deletes an inserted order (if any) and restores previously decremented stock on a best-effort basis before returning the error, and for COD it only clears the cart after a successful insert. On supported deployments the transaction guarantees atomicity.
+- For `CASH_ON_DELIVERY`, the cart update filters on the cart `_id`, authenticated `customerId`, and the `updatedAt` value read during the operation. If the cart changes concurrently, the update matches zero documents and returns `409` with `"Cart changed while placing the order. Please try again."`, preventing a stale checkout from clearing newer cart contents.
+- `ONLINE_PAYMENT` orders reserve stock at placement but do not update or clear the cart during creation. Payment initialization (`POST /api/payments/init`) also performs no cart or stock mutation. Verified success/failure/cancellation settlement (§21) clears only the paid order's cart quantities on success and restores reserved stock exactly once on verified failure/cancellation while preserving the cart for retry.
+- Rejected order creation attempts leave the cart and stock unchanged and create no order. For COD, the cart is cleared only after successful stock decrement and order insertion within the same atomic operation.
 - Order numbers are generated server-side and protected by the existing unique `orders.orderNumber` index; duplicate-key collisions are retried up to five times before returning a safe `409` error.
 - Cancellation restores stock only for allowed cancellation transitions (`PENDING`, `CONFIRMED`, or `PROCESSING` → `CANCELLED`). `DELIVERED`/`CANCELLED` terminal transitions and `SHIPPED → CANCELLED` are rejected with `409` before any stock restoration. Repeated cancellation attempts do not restore stock again.
 
@@ -1792,13 +1827,13 @@ Verified by `tests/customer-orders.test.ts` (`npm run test:customer-orders`) wit
 
 ### Summary
 
-Checkout is handled by the existing authenticated order-creation endpoint `POST /api/orders`. The endpoint accepts customer delivery information, validates cart contents, product availability, and current stock, calculates all monetary values on the server, stores delivery and item snapshots, decrements stock, clears the cart, and returns the created order. No new collection, schema field, index, dependency, payment gateway, or checkout route was added.
+Checkout is handled by the existing authenticated order-creation endpoint `POST /api/orders`. The endpoint accepts customer delivery information, validates cart contents, product availability, and current stock, calculates all monetary values on the server, stores delivery and item snapshots, decrements stock, and returns the created order. `CASH_ON_DELIVERY` clears the cart at creation; `ONLINE_PAYMENT` preserves the cart until a later verified payment-success step (updated in §20). No new collection, schema field, index, dependency, payment gateway, or checkout route was added in this step.
 
 ### Changed Files
 
 - `src/validations/order.validation.ts` — tightened delivery contact-number validation so it requires at least one digit, rejects punctuation-only values and newline/control characters, and allows an optional leading `(` in addition to `+` and digits while keeping the 5-30 character limit and allowed separators.
 - `src/controllers/order.controller.ts` — added explicit validation for malformed `carts.items`, validated each stored cart item as an object before checking product references and positive safe-integer quantities, and copied `deliveryInfo` into the new order as an independent snapshot object.
-- `tests/checkout-delivery.test.ts` *(new)* — integration coverage for checkout, delivery validation, server-side totals, snapshot immutability, stock, cart clearing, unavailable products, and cleanup.
+- `tests/checkout-delivery.test.ts` *(new)* — integration coverage for checkout, delivery validation, server-side totals, snapshot immutability, stock, COD cart clearing, online cart preservation, unavailable products, and cleanup.
 - `package.json` — added the `test:checkout` script.
 
 ### Delivery Information Validation
@@ -1843,16 +1878,16 @@ All monetary values are calculated only from current `products` data and stored 
 
 The client cannot set or influence any of these values. Product name, image URL, unit, price, and quantity are also snapshotted into `items` so later product edits do not change historical orders.
 
-Order creation preserves the existing transaction/fallback flow: conditional stock decrements, order insertion with a generated unique `GB-YYYYMMDD-XXXXXXXX` order number, and cart clearing (`items: []`) execute in the shared `src/utils/mongo-transaction.ts` helper, with compensating stock restoration on standalone deployments that do not support transactions. `paymentStatus` is always initialized to `PENDING` for both `CASH_ON_DELIVERY` and `ONLINE_PAYMENT`; no payment status transition or gateway logic is added. Success returns `201` with the full order response including `deliveryInfo`, item snapshots, `subtotal`, `discount`, `deliveryCharge`, and `totalPayable`.
+Order creation preserves the existing transaction/fallback flow: conditional stock decrements, order insertion with a generated unique `GB-YYYYMMDD-XXXXXXXX` order number, and cart clearing (`items: []`) for `CASH_ON_DELIVERY` execute in the shared `src/utils/mongo-transaction.ts` helper, with compensating stock restoration on standalone deployments that do not support transactions. For `ONLINE_PAYMENT`, stock is decremented and the order is created with `paymentStatus: "PENDING"` and `orderStatus: "PENDING"`, but the cart is preserved until verified payment success is implemented in the callback step. No payment status transition or gateway logic is executed during order creation. Success returns `201` with the full order response including `deliveryInfo`, item snapshots, `subtotal`, `discount`, `deliveryCharge`, and `totalPayable`.
 
 ### Test Results
 
 Verified with temporary Better Auth accounts, a temporary store, products, carts, and orders, all removed afterward with database collection counts matching the pre-test baseline:
 
 - `npm run test:checkout` — passed (6/6 tests and subtests):
-  - A valid `ONLINE_PAYMENT` checkout trimmed delivery strings, returned the stored delivery snapshot, calculated `79.99 * 2 + 45.5 * 3 = 296.48` server-side (`subtotal: 296.48`, `discount: 0`, `deliveryCharge: 0`, `totalPayable: 296.48`), generated an order number, decremented stock from 10 to 8 and 5 to 2, cleared the cart, and left `paymentStatus: "PENDING"` and `orderStatus: "PENDING"`.
+  - A valid `ONLINE_PAYMENT` checkout trimmed delivery strings, returned the stored delivery snapshot, calculated `79.99 * 2 + 45.5 * 3 = 296.48` server-side (`subtotal: 296.48`, `discount: 0`, `deliveryCharge: 0`, `totalPayable: 296.48`), generated an order number, decremented stock from 10 to 8 and 5 to 2, preserved both cart items and their quantities/totals, and left `paymentStatus: "PENDING"` and `orderStatus: "PENDING"`.
   - Updating the user profile's name, phone, and address afterward did not change the existing order's delivery snapshot returned by `GET /api/orders/:id`.
-  - A `CASH_ON_DELIVERY` checkout also remained `PENDING`, kept its own distinct delivery snapshot, and did not alter the earlier order.
+  - A `CASH_ON_DELIVERY` checkout also remained `PENDING`, kept its own distinct delivery snapshot, cleared the cart, and did not alter the earlier order.
   - Missing/null/non-object/blank/non-string/overlong delivery fields, invalid phone values (too short, alphabetic, punctuation-only, newline-containing, too long), unexpected nested/top-level fields, invalid/missing payment methods, non-object bodies, and query parameters all returned `400` without creating an order or changing stock/cart.
   - Out-of-stock, insufficient-stock, deleted-product, inactive-store, and empty-cart cases returned the expected `409`/`404`/`400` errors without creating orders or changing stock, and rejected carts retained their items.
 - `npm run test:order-stock` — passed (9/9), confirming Store Manager order, stock deduction, and cancellation behavior remain intact.
@@ -1864,7 +1899,7 @@ Verified with temporary Better Auth accounts, a temporary store, products, carts
 
 - `discount` and `deliveryCharge` remain `0` because the project has no coupon/discount or delivery-fee rules; totals still follow `subtotal - discount + deliveryCharge`.
 - Mixed-store carts are rejected rather than split; the existing `Order` model references one store.
-- Payment gateway integration, callbacks, transaction records, and payment-status updates remain out of scope; order creation keeps payment status `PENDING`.
+- Payment gateway callbacks/IPN and settlement are implemented in §21: verified success clears the ordered cart quantities, verified failure/cancellation restores reserved stock exactly once and preserves the cart, and order creation itself still leaves payment status `PENDING`.
 - No lint script or ESLint configuration exists in `greenbasket-server`; lint could not be run.
 
 ---
@@ -1967,3 +2002,367 @@ Verified by `tests/admin-transactions.test.ts` (`npm run test:admin-transactions
 - Before/after snapshots confirmed the temporary transaction documents were unchanged by all read endpoints; cleanup restored all collection counts to the pre-test baseline.
 - Existing `npm run test:order-stock`, `npm run test:customer-orders`, and `npm run test:checkout` suites, plus `npx tsc --noEmit` and `npm run build`, passed.
 - Lint remains unavailable because no lint script or ESLint configuration exists in `greenbasket-server`.
+
+---
+
+## 19. SSLCommerz Configuration Layer
+
+This step adds only the validated SSLCommerz environment configuration and a typed provider layer for future Hosted Payment Integration. No payment initialization endpoint, callback/IPN route, Order/Transaction writer, Cart change, Stock change, or frontend change was added. No SSLCommerz network request, sandbox request, or MongoDB query/write was performed.
+
+### Environment Configuration
+
+The backend validates these names in `src/config/env.ts` (values are never printed or committed):
+
+| Variable | Required | Behavior |
+| --- | --- | --- |
+| `SSLCOMMERZ_STORE_ID` | Yes | Merchant store ID. Must be 1-128 characters using letters, digits, dots, underscores, or hyphens. Missing or malformed values raise `SslCommerzConfigurationError` with a safe message that does not echo the input. |
+| `SSLCOMMERZ_STORE_PASS` | Yes | Store password. Must be 1-512 characters without control characters. Missing or malformed values raise a safe error without echoing the input. |
+| `SSLCOMMERZ_STORE_IS_LIVE` | No | Mode selector. Defaults to Sandbox when unset, blank, or `false`. Live mode is enabled only when explicitly set to `true` (case-insensitive). Any other value is rejected with a safe error. |
+| `SERVER_URL` | No | Public backend base URL reserved for future payment callback URLs. Must be a valid `http(s)` URL; trailing slashes are stripped. Defaults to `http://localhost:${PORT}` for local development. When `SSLCOMMERZ_STORE_IS_LIVE=true`, it must use `https://`. |
+
+These variables are server-side only. `greenbasket-server/.env` was not modified; the existing `.env` already contained valid values for the three SSLCommerz credential/mode names (current mode is Sandbox), and `SERVER_URL` safely falls back to the local default until a public URL is configured.
+
+### Provider Layer and Endpoints
+
+`src/config/sslcommerz.ts` exports:
+
+- `SSLCOMMERZ_SANDBOX_BASE_URL = "https://sandbox.sslcommerz.com"`
+- `SSLCOMMERZ_LIVE_BASE_URL = "https://securepay.sslcommerz.com"`
+- `resolveSslCommerzEndpoints(isLive: boolean)` returning the base URL and the official Hosted Payment endpoints:
+  - Initiation: `/gwprocess/v4/api.php`
+  - Validation: `/validator/api/validationserverAPI.php`
+  - Refund / transaction query: `/validator/api/merchantTransIDvalidationAPI.php`
+- Validation helpers `parseSslCommerzStoreId`, `parseSslCommerzStorePass`, `parseSslCommerzIsLive`, and `SslCommerzConfigurationError`
+- Immutable `SslCommerzProvider` holding `mode` (`sandbox` or `live`), `isLive`, `baseUrl`, `serverUrl`, and `endpoints`
+
+`env.sslCommerz` exposes the configured `SslCommerzProvider`; `env.serverUrl` exposes the validated public base URL. All endpoints use HTTPS, and the runtime environment's minimum TLS version is TLS 1.2 (`tls.DEFAULT_MIN_VERSION = TLSv1.2`, OpenSSL 3.5.9).
+
+### Security Behavior
+
+- Sandbox is the default mode; Live requires an explicit `true` flag and an HTTPS `SERVER_URL`.
+- Credentials are stored in private class fields (`#storeId`, `#storePass`) and omitted from `console.log`/`util.inspect` output and `JSON.stringify` via `toJSON()`. No credential values appear in configuration error messages.
+- Credential-bearing validation/status request URLs are constructed only inside the server-side HTTP client and are never logged or exposed in API responses (§21).
+- No secrets or `.env` values were printed during implementation or verification.
+
+### Files and Verification
+
+- Modified: `src/config/env.ts`, `docs/PROJECT_DOCUMENTATION.md`
+- Created: `src/config/sslcommerz.ts`
+
+Verification results:
+
+- `npx tsc --noEmit` passed.
+- ESLint is unavailable: no ESLint package, configuration, or lint script exists in `greenbasket-server`; no packages were installed.
+- Sandbox default confirmed when `SSLCOMMERZ_STORE_IS_LIVE` is unset or `false`; Live endpoint selection confirmed with `true` and an HTTPS `SERVER_URL`.
+- Missing/malformed `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASS`, `SSLCOMMERZ_STORE_IS_LIVE`, and `SERVER_URL` produce safe errors that do not echo supplied values.
+- Inspect/JSON output of the configured provider contains no store ID or store password.
+- No payment requests and no MongoDB access or writes were performed during this step.
+
+---
+
+## 20. SSLCommerz Payment Initialization (Step 2)
+
+### Summary
+
+This step adds the authenticated `POST /api/payments/init` endpoint, server-side transaction ID generation, pending transaction persistence, and the server-to-server SSLCommerz Hosted Payment Session API call. It returns only the SSLCommerz `GatewayPageURL` and safe transaction metadata. Callback/IPN routes, gateway validation, payment-status settlement (`PAID`/`FAILED`/`REFUNDED`), refunds, cart clearing after online payment, and reserved-stock restoration on failed online payment are intentionally not implemented in this step. No frontend file, `.env` value, or unrelated API was changed.
+
+### Files
+
+- Created: `src/validations/payment.validation.ts`, `src/lib/sslcommerz-client.ts`, `src/controllers/payment.controller.ts`, `src/routes/payment.routes.ts`, `tests/payment-init.test.ts`
+- Modified: `src/app.ts` (mounts `paymentRouter` under `/api`), `src/types/transaction.types.ts` (optional `gatewayPageUrl`, `gatewaySessionKey`, `failureReason`), `src/models/transaction.model.ts` (partial unique pending-per-order index), `src/controllers/order.controller.ts` (online checkout preserves cart; COD still clears it), `tests/checkout-delivery.test.ts` (updated online/COD cart expectations), `package.json` (`test:payments`), `docs/PROJECT_DOCUMENTATION.md`
+
+### Endpoint and Access Control
+
+`POST /api/payments/init`
+
+- Protected by `requireAuth` followed by `requireRoles("NORMAL_USER")` in `src/routes/payment.routes.ts`.
+- Unauthenticated requests return `401` (`"Authentication is required."`); authenticated `ADMIN`/`STORE_MANAGER` accounts return `403` (`"Insufficient permissions for this operation."`).
+
+Request body:
+
+```json
+{
+  "orderId": "66b1f2c3d4e5f6a7b8c9d0e1"
+}
+```
+
+- Only `orderId` (24-character hexadecimal MongoDB `ObjectId`) is accepted. Missing/invalid IDs return `400`.
+- Unexpected body fields such as `amount`, `currency`, `paymentStatus`, `customerId`, or customer details return `400` (`"Unexpected field(s) in request body: ..."`); query parameters on the endpoint also return `400`.
+- Client-supplied amount, currency, status, and customer info are never trusted or persisted.
+
+### Eligibility and Trusted Data
+
+Before any transaction is created or provider call is made, the backend loads the order scoped to `{ _id: orderId, customerId }` using the trusted session customer ID:
+
+- Foreign or missing order: `404` (`"Order not found."`).
+- Non-`ONLINE_PAYMENT` order (including COD): `409` (`"This order is not eligible for online payment initialization."`).
+- Order `paymentStatus` must be `PENDING` (`409`, `"Order payment is not in a payable state."`) and `orderStatus` must be `PENDING` (`409`, `"Order status is not eligible for payment initialization."`).
+- `order.totalPayable` must be a finite BDT amount from `10` to `500000` with at most two decimal places; otherwise `409` (`"Order amount is outside the supported SSLCommerz limits."`). The amount is sent as `234.50` style two-decimal BDT; it is never taken from the request.
+- Order items and delivery snapshot must be valid/complete (`409` on malformed stored data).
+- Customer email is read server-side from the Better Auth `user` collection by the trusted customer ID and validated; missing/invalid email returns `409` (`"A verified customer email is required for online payment."`).
+
+### Transaction ID and Persistence Flow
+
+- Transaction IDs are generated with Node `crypto.randomBytes(6)` (12 uppercase hex characters) in the format `GB-TXN-YYYYMMDD-<12 hex>` (UTC date, 28 characters, under SSLCommerz's 30-character limit). Insert collisions on `transactionId` are retried up to five times.
+- A `PENDING` transaction document is inserted **before** calling SSLCommerz, with `transactionId`, `orderId`, `customerId`, `amount` (`order.totalPayable`), `paymentMethod: "ONLINE_PAYMENT"`, `paymentStatus: "PENDING"`, `transactionTime`, `createdAt`, and `updatedAt`.
+- `transactions_order_pending_unique_idx` is a unique partial index on `{ orderId: 1 }` with `partialFilterExpression: { paymentStatus: "PENDING" }`, guaranteeing at most one pending attempt per order. Duplicate concurrent insert races are converted into either an idempotent response or a safe `409`.
+- Duplicate initialization behavior:
+  - Existing `PENDING` transaction with a stored `gatewayPageUrl`: returns `200` with the same safe response (`"Payment initialization already completed for the pending attempt."`) and does **not** call SSLCommerz again.
+  - Existing `PENDING` transaction without a URL (provider call still in progress): returns `409` (`"Payment initialization is already in progress for this order."`).
+- On provider failure, the pending transaction is updated to `paymentStatus: "FAILED"` with a safe enum `failureReason` (`NETWORK_ERROR`, `TIMEOUT`, `HTTP_ERROR`, `INVALID_RESPONSE`, `PROVIDER_REJECTED`, `MISSING_GATEWAY_URL`, or `INVALID_GATEWAY_URL`) and `updatedAt`, and the client gets a generic `502` (`"Payment initialization failed. Please try again."`). The failed attempt is not marked PAID and a later retry creates a fresh transaction ID. The only log line is `[payments] SSLCommerz initialization failed (<failureReason>).`
+- On provider success, the transaction is conditionally updated (`_id`, `transactionId`, `paymentStatus: "PENDING"`) with `gatewayPageUrl`, optional `gatewaySessionKey` (when returned), and `updatedAt`. No order fields are modified: the order remains `paymentStatus: "PENDING"` and `orderStatus: "PENDING"`; no stock or cart writes occur.
+
+### SSLCommerz Session API Integration
+
+`src/lib/sslcommerz-client.ts` calls the configured `env.sslCommerz.endpoints.initUrl` (`https://sandbox.sslcommerz.com/gwprocess/v4/api.php` in Sandbox, `https://securepay.sslcommerz.com/gwprocess/v4/api.php` in Live) with:
+
+- `POST` `application/x-www-form-urlencoded` body (`Accept: application/json`, `redirect: "error"`).
+- A 10-second timeout via `AbortSignal.timeout(10_000)`; TLS 1.2 is the runtime minimum. Timeout during connect/body read maps to `TIMEOUT`; other transport failures map to `NETWORK_ERROR`.
+- Server-only merchant credentials `store_id` and `store_passwd` in the request body only. They are never logged, returned, or placed in URLs.
+- Standard Session API fields: `tran_id`, `total_amount` (two decimals), `currency: "BDT"`, `success_url`, `fail_url`, `cancel_url`, `ipn_url`, `emi_option: "0"`, `shipping_method: "Courier"`, `num_of_item`, `product_name` (order item names/quantities, bounded to 250 chars), `product_category: "Grocery"`, `product_profile: "general"`, customer fields (`cus_name`, `cus_email`, `cus_add1`, `cus_add2`, `cus_city`, `cus_state`, `cus_postcode`, `cus_country: "Bangladesh"`, `cus_phone`, `cus_fax`), shipping fields (`ship_name`, `ship_add1`, `ship_add2`, `ship_city`, `ship_state`, `ship_postcode`, `ship_country`), and `value_a` (order ID), `value_b` (order number), `value_c` (customer ID).
+- Callback URLs are built from validated `env.serverUrl`: `${env.serverUrl}/api/payments/success`, `/fail`, `/cancel`, and `/ipn`. These public callback/IPN routes and their verification/settlement behavior are documented in §21 (they were not part of this initialization step).
+- Responses must be HTTP 2xx, valid JSON object, bounded to 100,000 characters, with string `status` equal to `SUCCESS` (case-insensitive). `GatewayPageURL` must be a non-empty HTTPS URL on the configured SSLCommerz hostname (optionally `:443`, no username/password) and at most 2,048 characters. Missing URL maps to `MISSING_GATEWAY_URL`; invalid URL/host maps to `INVALID_GATEWAY_URL`; malformed/non-success provider status maps to `INVALID_RESPONSE`/`PROVIDER_REJECTED`.
+
+Success response (`201`):
+
+```json
+{
+  "status": "success",
+  "message": "Payment initialized successfully.",
+  "data": {
+    "transactionId": "GB-TXN-20261222-A1B2C3D4E5F6",
+    "orderId": "66b1f2c3d4e5f6a7b8c9d0e1",
+    "orderNumber": "GB-20261222-1234ABCD",
+    "amount": 234.5,
+    "currency": "BDT",
+    "paymentStatus": "PENDING",
+    "gatewayPageURL": "https://sandbox.sslcommerz.com/gwprocess/v4/checkout/test-session"
+  }
+}
+```
+
+- Response `data` contains only these seven safe fields; it never includes credentials, raw provider responses, or gateway error details.
+- Idempotent duplicate response uses `200` with message `"Payment initialization already completed for the pending attempt."` and the same `data` shape.
+
+### Cart and Stock Behavior
+
+- Online order creation (`POST /api/orders`) still decrements product stock atomically (reserving stock at order time) but no longer clears the cart; the cart items remain for the customer. COD order creation continues to clear the cart as before.
+- `POST /api/payments/init` performs no stock decrement and no cart mutation; it does not clear the cart, mark the order `PAID`, change `orderStatus`, or modify order fields.
+- Verified callback/IPN settlement (§21) clears the cart only after verified payment success and restores the stock reserved at order time exactly once for verified failure/cancellation using the existing conditional order transition/restoration pattern. Cart contents remain available after failed/cancelled online payment so the customer can retry with a new order.
+
+### Test Results
+
+`npm run test:payments` (`tests/payment-init.test.ts`) — passed (9/9 tests and subtests) with all SSLCommerz HTTP calls intercepted in-process by a fetch mock; non-SSLCommerz requests (auth server/local API) were delegated to the real fetch. Covered:
+
+- Transaction ID format/length (`<=30`, `GB-TXN-YYYYMMDD-12HEX`) and uniqueness over 1,000 generated IDs.
+- Unauthenticated (`401`) and non-customer role (`403`) rejection.
+- Wrong-owner order (`404`), unexpected body fields (`amount`, `paymentStatus`), missing/invalid `orderId`, and query parameters (`400`), with no transactions or provider calls created.
+- COD order, already `PAID` order, non-`PENDING` order status, and below-minimum/above-maximum amounts (`409`), with no transaction/provider call.
+- Successful initialization: persisted `PENDING` transaction before provider call, exact Session API endpoint/form fields/callback URLs/customer snapshot, valid `GatewayPageURL`, secret-free response, order unchanged (`PENDING`/`PENDING`), cart preserved, stock unchanged, idempotent duplicate `200` with no second provider call.
+- Concurrent duplicate request returns `409` while first provider call is in flight; only one pending transaction/provider call exists afterward.
+- Network failure (`NETWORK_ERROR`), missing `GatewayPageURL` (`MISSING_GATEWAY_URL`), and malformed JSON (`INVALID_RESPONSE`) each return generic `502`, record a `FAILED` transaction with safe reason, do not leak credentials/raw errors in response or logs, and allow a fresh retry with a new transaction ID until success.
+- COD checkout regression clears the cart and init rejects it without a provider call; initialization never deducts stock again.
+
+Regression verification:
+
+- `npm run test:checkout` — passed (6/6), including preserved online cart and cleared COD cart.
+- `npm run test:admin-transactions` — passed.
+- `npm run test:order-stock` — passed (9/9).
+- `npm run test:customer-orders` — passed (7/7).
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+- ESLint remains unavailable: no ESLint package, configuration, or lint script exists in `greenbasket-server`; no packages were installed.
+- No real SSLCommerz sandbox or live request was made; `.env` was not modified; no callback/IPN routes were implemented as part of this initialization step (they are added separately in §21).
+
+---
+
+## 21. SSLCommerz Verified Payment Callbacks and Settlement (Step 3)
+
+### Summary
+
+This step adds the public SSLCommerz callback/IPN routes and server-side payment verification and settlement:
+
+- `POST /api/payments/success`
+- `POST /api/payments/fail`
+- `POST /api/payments/cancel`
+- `POST /api/payments/ipn`
+
+Callbacks are accepted without customer authentication as `application/x-www-form-urlencoded` payloads (bounded to 100 KB), but callback-supplied status, amount, currency, risk level, customer identity, and hash/signature fields are never trusted or persisted. Each callback is resolved against the local transaction/order in MongoDB and then verified through the official SSLCommerz server-to-server API using the configured sandbox/live endpoint. Only provider-verified transitions can mark a payment `PAID`/`FAILED`, update the order, clear cart quantities, or restore reserved stock.
+
+No frontend file, `.env` value, or unrelated API was changed, no packages were installed, and no real SSLCommerz network request was made during verification.
+
+### Files
+
+- Created: `src/controllers/payment-callback.controller.ts`, `src/lib/payment-settlement.ts`, `src/utils/order-stock.ts`, `tests/payment-callbacks.test.ts`
+- Modified: `src/config/sslcommerz.ts` (`transactionStatusUrl` endpoint), `src/types/transaction.types.ts` (verification metadata fields and status enums), `src/lib/sslcommerz-client.ts` (Order Validation and transaction status API calls/parsers), `src/validations/payment.validation.ts` (callback/IPN payload parser), `src/routes/payment.routes.ts` (public callback routes with urlencoded parser), `src/controllers/order.controller.ts` (reuses shared stock restoration helpers), `package.json` (`test:payment-callbacks`), `docs/PROJECT_DOCUMENTATION.md`
+
+### Public Endpoints and Request Handling
+
+- `POST /api/payments/success|fail|cancel|ipn` are unauthenticated callback endpoints. They use route-level `express.urlencoded({ extended: false, limit: "100kb" })`; query parameters are rejected with `400`.
+- Only the identifiers needed to locate and verify the payment are read from the callback body:
+  - `success`: required non-empty `tran_id` and required non-empty `val_id`.
+  - `fail` / `cancel`: required non-empty `tran_id`.
+  - `ipn`: required non-empty `tran_id`; optional `val_id` (blank/absent is treated as omitted).
+- Missing, non-string, repeated, overlong, or control-character-containing identifiers return `400` (`"tran_id is required."`, `"val_id is required."`, or `"Invalid payment callback payload."`).
+- Unknown `tran_id` returns `404` (`"Transaction not found."`) without calling the provider.
+- Every other callback field (provider status, amount, currency, risk level, `verify_sign`, `verify_key`, card details, etc.) is ignored and never stored or trusted.
+- Supported callbacks remain HTTPS-only at the provider layer and use the configured sandbox/live endpoint from `env.sslCommerz.endpoints`.
+
+### Server-Side Verification
+
+`src/lib/sslcommerz-client.ts` adds two server-to-server `GET` verifications. Both use `redirect: "error"`, a 10-second `AbortSignal.timeout`, bounded JSON parsing (100,000 characters), strict schema/type/control-character validation, and safe discriminated results (`verified`, `rejected`, `unavailable`) with safe enum reasons only. Credentials are placed only in the server-side query string and are never logged or returned.
+
+1. **Order Validation API** (`GET {baseUrl}/validator/api/validationserverAPI.php?val_id=...&store_id=...&store_passwd=...&format=json`):
+   - Used for success callbacks and IPN success verification, and for IPN `val_id` values.
+   - Accepts only normalized provider status `VALID` or `VALIDATED`.
+   - Requires returned `tran_id`, `val_id`, `amount`, and `currency` to match the local transaction ID, submitted validation ID, order `totalPayable` amount, and `BDT` respectively.
+   - Parses optional `risk_level` (`0`/`1`; missing defaults to `0`, malformed is rejected as an invalid provider response), optional `bank_tran_id`, and optional gateway payment time from `tran_date`/`validated_on`.
+   - Provider rejections map to `409` (`"Payment could not be verified."`); provider network/HTTP/timeout/malformed-response failures map to `502` (`"Payment verification is temporarily unavailable. Please try again."`).
+
+2. **Merchant Transaction Status API** (`GET {baseUrl}/validator/api/merchantTransIDvalidationAPI.php?tran_id=...&store_id=...&store_passwd=...&format=json`):
+   - Used for fail/cancel callbacks and IPN flows without a usable success validation.
+   - Reads the `element` record(s), requires exactly one record matching the local `tran_id`, and validates amount and `BDT` currency.
+   - Accepts statuses `VALID`, `VALIDATED`, `FAILED`, and `CANCELLED` (`CANCELED` is normalized to `CANCELLED`); other statuses are rejected.
+   - `no_of_trans_found: 0`, an empty `element`, or provider `INVALID_TRANSACTION`/`NOT_FOUND` responses map to `TRANSACTION_NOT_FOUND` and return `409`.
+   - Fail/cancel callbacks only settle failure when the verified provider status is `FAILED` or `CANCELLED`; a verified `VALID`/`VALIDATED` status returns `409` without mutation.
+
+### IPN Flow
+
+- If the IPN payload contains `val_id`, the Order Validation API is called first. A verified success settles the payment.
+- If that validation is **rejected** (for example, a failed payment carrying a dummy/unusable validation ID), the status API is consulted so a provider-verified `FAILED`/`CANCELLED` status can still settle. If the status API reports `VALID`/`VALIDATED` with a validation ID, that ID is validated through the Order Validation API (and a previously rejected identical ID is rejected without re-querying); missing `val_id` is rejected with `409`. No payment is marked paid without a verified Order Validation result.
+- If the provider is unavailable during either required verification, the callback returns `502` without mutation.
+
+### Local Eligibility and State Checks
+
+Before calling the provider for a pending transaction:
+
+- The local transaction must exist and use `ONLINE_PAYMENT`.
+- The owned order (`_id` + `customerId`) must exist, use `ONLINE_PAYMENT`, have `paymentStatus: "PENDING"`, and have a valid `totalPayable` equal to the local transaction `amount`.
+- Inconsistent/missing local data returns `409` without provider or database mutation.
+- Already finalized or risk-held transactions short-circuit without provider calls or rewrites. IPN returns idempotent `200` JSON; browser callbacks redirect `303` to the current result page (§22):
+  - `PAID` → success (`IPN`: `"Payment has already been verified successfully."`).
+  - `FAILED`/`REFUNDED` or any transaction with existing verification metadata → failed/cancelled/pending according to the stored state (`IPN`: `"Payment transaction has already been finalized."`).
+  - `HELD_FOR_REVIEW` → pending (`IPN`: `"Payment is held for manual review."`).
+
+### Transaction Metadata, Settlement, and Idempotency
+
+Verified details are stored in the existing `transactions` collection using optional fields: `valId`, `bankTranId`, `gatewayPaymentTime`, `riskLevel`, `gatewayStatus`, `verificationStatus`, `verifiedAmount`, `verifiedCurrency`, `verifiedAt`, plus `updatedAt`. Existing admin transaction list/detail responses remain unchanged and expose only their existing safe fields.
+
+**Verified success (`risk_level = 0`):**
+
+- Atomically claims the transaction with a conditional update (`paymentStatus: "PENDING"` and no existing `verificationStatus`) to `paymentStatus: "PAID"`, `verificationStatus: "VERIFIED_SUCCESS"`, `gatewayStatus: "VALID"|"VALIDATED"`, `riskLevel: 0`, amount/currency, and provider metadata.
+- Conditionally updates the owned order to `paymentStatus: "PAID"`; `orderStatus` becomes `CONFIRMED` only when it was `PENDING`, preserving any already-progressed status. Cancelled or conflicting orders cause no paid state.
+- Clears only that customer's cart quantities corresponding to the paid order's product quantities using an atomic aggregation-pipeline update. Quantities above the ordered amounts and unrelated/new cart items are preserved; other customers' carts are untouched.
+- Does not change product stock (stock was already reserved at order time).
+- Repeated success callbacks do not repeat cart clearing or updates; IPN returns `200` `"Payment has already been verified successfully."`, while browser callbacks redirect `303` to the success page.
+- Later fail/cancel callbacks on an already-paid transaction never overwrite the paid state; IPN returns `200` `"Payment has already been verified successfully; failure/cancellation callback ignored."`, while browser callbacks redirect `303` to the success page.
+- Verified failures/cancellations are terminal in the opposite direction: a later success callback performs no provider verification or mutation; IPN returns `200` `"Payment transaction has already been finalized."`, while browser callbacks redirect `303` to the failed or cancelled page.
+
+**Verified success with `risk_level = 1`:**
+
+- Stores `verificationStatus: "HELD_FOR_REVIEW"` and verification metadata on the transaction while leaving `paymentStatus: "PENDING"`.
+- Does not mark the order paid, clear the cart, or alter stock. The transaction remains `PENDING`/held for manual review; repeated success/fail/cancel callbacks return the held outcome without provider calls (`IPN`: `200` JSON; browser: `303` to the pending page).
+
+**Verified failure/cancellation:**
+
+- Classification follows the verified provider status, not the callback route label or callback-supplied status:
+  - `FAILED` → `paymentStatus: "FAILED"`, `verificationStatus: "VERIFIED_FAILURE"`, `gatewayStatus: "FAILED"`.
+  - `CANCELLED` → `paymentStatus: "FAILED"`, `verificationStatus: "VERIFIED_CANCELLATION"`, `gatewayStatus: "CANCELLED"`.
+- Conditionally updates the order to `paymentStatus: "FAILED"` and `orderStatus: "CANCELLED"` when its current status is cancellable (`PENDING`, `CONFIRMED`, or `PROCESSING`).
+- Restores the reserved order product stock exactly once via `$inc` using the shared helpers in `src/utils/order-stock.ts`; product documents that no longer exist are skipped with a safe warning.
+- Preserves the customer cart so the customer can retry with a new order.
+- If the order was already `CANCELLED` before settlement, the transaction/order payment status updates to `FAILED` without restoring stock again. Missing products or order/transaction state conflicts fail safely without duplicate restoration.
+- Already-finalized failures/cancellations do not repeat mutations; IPN returns `200` `"Payment transaction has already been finalized."`, while browser callbacks redirect `303` to the stored failed/cancelled result.
+
+**Transactions and standalone fallback:**
+
+- Settlement runs through `runWithTransaction` in `src/utils/mongo-transaction.ts`: on replica-set/mongos deployments all claims, order updates, cart clearing, and stock restoration commit atomically; any error rolls back.
+- On standalone deployments without transaction support, the conditional transaction claim remains the single atomic idempotency gate. Expected order/cart/stock failures are compensated with conditional rollback updates so duplicate/concurrent callbacks cannot double-apply cart clearing or stock restoration.
+- IPN success/failure responses use `{ "status": "success", "message": "<safe message>", "data": { "transactionId", "orderId", "paymentStatus", "verificationStatus" } }`. Browser success/fail/cancel callbacks redirect `303` to the fixed frontend result routes documented in §22. Error responses remain safe JSON and never redirect.
+
+### Error Responses
+
+| Status | Cases |
+| --- | --- |
+| `200` | IPN verified settlement, risk-held payment, or idempotent already-paid/already-finalized callback |
+| `303` | Browser success/fail/cancel callback handled (settled, risk-held, or idempotent duplicate/finalized) and redirected to the frontend result page (§22) |
+| `400` | Malformed/missing callback fields, repeated fields, invalid query parameters |
+| `404` | Unknown `tran_id` |
+| `409` | Provider verification rejected (invalid/mismatched validation or status data), ineligible/inconsistent local transaction/order, non-failure status on fail/cancel, settlement conflict |
+| `502` | SSLCommerz validation/status API unavailable (network, HTTP, timeout, malformed response) |
+| `500` | Unexpected server/database error with generic `"Internal server error."` |
+
+### Tests and Verification
+
+`npm run test:payment-callbacks` (`tests/payment-callbacks.test.ts`) — passed (9/9 tests and subtests) with every `sslcommerz.com`/`*.sslcommerz.com` request intercepted in-process by a fetch mock; no real provider request was made. Test data is removed and baseline collection counts are restored in cleanup. Covered:
+
+- Valid success callback: `303` redirect to `/dashboard/customer/payment/success` with only the safe `transactionId` query value after settlement, exact Order Validation API query/endpoint, ignored tampered callback fields (including attempted `redirect_url`/`return_url`), stored metadata (`valId`, `bankTranId`, risk/status/verified amount/currency/timestamps), transaction/order `PAID`, `orderStatus: CONFIRMED`, cart quantities cleared only for that customer's paid order quantities while unrelated/extra quantities and other carts are preserved, stock unchanged, and no secret leakage.
+- Invalid validation status, mismatched/unknown validation ID, mismatched `tran_id`, amount, and currency (`409`); invalid provider response body, HTTP failure, and timeout (`502`); all leave transaction/order/stock/cart untouched, return JSON errors with no redirect, and keep responses/logs secret-free.
+- `risk_level: 1` hold: `303` redirect to `/dashboard/customer/payment/pending`; transaction `PENDING`/`HELD_FOR_REVIEW`, order `PENDING`, cart/stock untouched; repeated success and late fail callbacks redirect `303` to pending without provider calls or writes.
+- Fail and cancel callbacks verified through the status API (tampered callback fields ignored): `303` redirects to `/dashboard/customer/payment/failed` and `/dashboard/customer/payment/cancelled` respectively, `FAILED`/`VERIFIED_FAILURE` and `CANCELLED`/`VERIFIED_CANCELLATION`, order `FAILED`/`CANCELLED`, multi-product stock restored exactly once before redirect, cart preserved; duplicate browser fail/cancel and late success redirect to the stored result without restoring again or overwriting terminal state.
+- Non-failure provider statuses (`VALID`/`VALIDATED` on fail/cancel), mismatched status IDs/amounts/currencies, status API HTTP errors/malformed responses return JSON errors without redirects and leave state untouched.
+- IPN flows: validation-based success with tampered IPN fields, status-based failure without `val_id`, rejected-validation fallback to status verification for failure, rejected validation with provider-valid status still rejected, and missing validation ID on valid status (`409`); JSON responses remain redirect-free.
+- Duplicate and concurrent callbacks (`success` + `ipn`, `success` + `fail` races) preserve exactly-once state/cart/stock outcomes; duplicate success clears cart quantities once; browser callbacks redirect to the final stored result; late fail/cancel never overwrite verified success.
+- Malformed payloads (missing/repeated fields, empty body, query parameters including attempted redirect URLs) and unknown transactions return `400`/`404` JSON with zero provider calls, no redirect, and no mutation.
+- Regression suites passed sequentially: `npm run test:payments` (9/9), `npm run test:checkout` (6/6), `npm run test:admin-transactions` (8/8), `npm run test:order-stock` (9/9), `npm run test:customer-orders` (7/7), `npm run test:products` (11/11); `npx tsc --noEmit` and `npm run build` passed.
+- ESLint remains unavailable (no ESLint package/config/script); no packages were installed.
+
+### Known Limitations / Out of Scope
+
+- No admin/manual-review endpoint exists yet to release or reject `HELD_FOR_REVIEW` (risk-level 1) transactions; those require an operational/manual process or a later feature.
+- Refund workflows/status transitions to `REFUNDED`, COD collection confirmation, and email/SMS notifications are not implemented.
+- Real sandbox/live SSLCommerz integration testing was not performed; all provider calls in tests are mocked.
+
+---
+
+## 22. SSLCommerz Browser Callback Redirects (Step 4)
+
+### Summary
+
+Browser-facing SSLCommerz callbacks (`POST /api/payments/success`, `/fail`, `/cancel`) now respond with HTTP `303 See Other` redirects to fixed frontend result pages after the existing verification and awaited settlement logic completes. The server-to-server IPN endpoint (`POST /api/payments/ipn`) remains JSON-only and never redirects.
+
+Redirect locations are built exclusively from the existing validated `env.clientUrl` and hard-coded paths; no caller-supplied redirect URL is accepted. No frontend pages were created, `.env` was not modified, payment initialization and unrelated order logic were untouched, and no packages were installed.
+
+### Files
+
+- Modified: `src/controllers/payment-callback.controller.ts` — browser result outcome mapping, safe `303` redirect helpers for success/fail/cancel callbacks, and separate IPN JSON precheck/settlement responses.
+- Modified: `tests/payment-callbacks.test.ts` — redirect destination/status assertions, settlement-before-redirect checks, duplicate/finalized redirect checks, IPN no-redirect checks, and attempted user-controlled redirect rejection coverage.
+- Modified: `docs/PROJECT_DOCUMENTATION.md` — §21 response updates and this §22 redirect documentation.
+
+### Frontend Result Routes
+
+All paths are appended to the validated `env.clientUrl` (trailing slashes stripped in `src/config/env.ts`):
+
+| Browser callback outcome | Stored transaction state | Redirect target |
+| --- | --- | --- |
+| Verified successful payment or duplicate success | `paymentStatus: "PAID"`, `verificationStatus: "VERIFIED_SUCCESS"` | `${env.clientUrl}/dashboard/customer/payment/success` |
+| Verified failed payment | `paymentStatus: "FAILED"`, `verificationStatus: "VERIFIED_FAILURE"` | `${env.clientUrl}/dashboard/customer/payment/failed` |
+| Verified cancelled payment | `paymentStatus: "FAILED"`, `verificationStatus: "VERIFIED_CANCELLATION"` | `${env.clientUrl}/dashboard/customer/payment/cancelled` |
+| Risk-held payment | `paymentStatus: "PENDING"`, `verificationStatus: "HELD_FOR_REVIEW"` | `${env.clientUrl}/dashboard/customer/payment/pending` |
+
+- Duplicate/finalized browser callbacks redirect according to the persisted transaction state rather than the callback route label. For example, a late success callback after verified failure/cancellation redirects to the stored failed/cancelled page, while a late fail/cancel callback after verified success redirects to the success page.
+- Any other non-paid/finalized state safely maps to the pending page rather than reporting success.
+- The only query parameter added is `transactionId`, containing the locally stored transaction ID URL-encoded via `URLSearchParams`.
+- Redirects never include provider errors, validation secrets, store credentials, card details, or customer information.
+
+### Ordering, Safety, and IPN Preservation
+
+- `303` redirects are emitted only after the awaited settlement result is handled. Successful payments have updated transaction/order state and cleared the appropriate cart quantities before redirecting; verified failures/cancellations have updated state and restored reserved stock before redirecting.
+- Malformed payloads (`400`), unknown transactions (`404`), rejected verification/inconsistent state (`409`), provider-unavailable failures (`502`), and unexpected errors (`500`) remain safe JSON responses without a `Location` header. They never redirect to a success page.
+- Callback query parameters (including attempted `redirect_url`) continue to be rejected with `400` before processing. Extra body fields such as `redirect_url` or `return_url` are ignored; redirect targets are not derived from request data.
+- Duplicate, concurrent, and risk-held behavior is unchanged: precheck/idempotent paths redirect to the current persisted outcome without provider calls or duplicate mutations, and concurrent success/failure races redirect each callback to the final committed result.
+- `POST /api/payments/ipn` continues returning its existing `200` JSON acknowledgement (or JSON error) with no `Location` header.
+
+### Tests and Verification
+
+- `npm run test:payment-callbacks` — passed (9/9 tests with all provider calls mocked; no real SSLCommerz requests):
+  - Success, failure, and cancellation callbacks return `303` to the exact trusted route with only `transactionId`.
+  - Redirect response is received only after settlement state/cart/stock changes are committed.
+  - Risk-held success and duplicate held callbacks redirect to the pending route without provider calls or further mutation.
+  - Duplicate/finalized browser callbacks and success/failure races redirect to the correct persisted result; duplicate IPN remains JSON without redirect.
+  - IPN success/failure/fallback flows remain JSON `200` with no `Location` header.
+  - Attempted `redirect_url`/`return_url` body fields are ignored and attempted redirect query parameters return `400` without provider calls.
+  - Existing invalid verification, provider-unavailable, malformed, concurrent, idempotency, stock, cart, and risk-review assertions still pass.
+- Sequential regression suites passed: `npm run test:payments` (9/9), `npm run test:checkout` (6/6), `npm run test:admin-transactions` (8/8), `npm run test:order-stock` (9/9), `npm run test:customer-orders` (7/7), `npm run test:products` (11/11).
+- `npx tsc --noEmit` and `npm run build` passed; `git diff --check` passed.
+- ESLint remains unavailable (no ESLint package/config/script); no packages were installed.

@@ -13,6 +13,9 @@
     "test:customer-orders": "node --import tsx --test tests/customer-orders.test.ts",
     "test:checkout": "node --import tsx --test tests/checkout-delivery.test.ts",
     "test:admin-transactions": "node --import tsx --test tests/admin-transactions.test.ts",
+    "test:payments": "node --import tsx --test tests/payment-init.test.ts",
+    "test:payment-callbacks": "node --import tsx --test tests/payment-callbacks.test.ts",
+    "test:products": "node --import tsx --test tests/product-search.test.ts",
     "seed:categories": "tsx src/scripts/seed-categories.ts",
     "update:category-images": "tsx src/scripts/update-category-images.ts"
   },

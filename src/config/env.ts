@@ -1,5 +1,12 @@
 import dotenv from "dotenv";
 
+import {
+  parseSslCommerzIsLive,
+  parseSslCommerzStoreId,
+  parseSslCommerzStorePass,
+  SslCommerzProvider,
+} from "./sslcommerz.js";
+
 dotenv.config({ quiet: true });
 
 function readRequiredEnv(name: string): string {
@@ -58,9 +65,39 @@ if (!/^mongodb(\+srv)?:\/\//.test(mongodbUri)) {
   throw new Error("MONGODB_URI must start with mongodb:// or mongodb+srv://.");
 }
 
+const port = readPort();
+const serverUrl = readHttpUrl(
+  "SERVER_URL",
+  readOptionalEnv("SERVER_URL") ?? `http://localhost:${port}`,
+);
+const sslCommerzStoreId = parseSslCommerzStoreId(
+  readOptionalEnv("SSLCOMMERZ_STORE_ID"),
+);
+const sslCommerzStorePass = parseSslCommerzStorePass(
+  readOptionalEnv("SSLCOMMERZ_STORE_PASS"),
+);
+const sslCommerzIsLive = parseSslCommerzIsLive(
+  readOptionalEnv("SSLCOMMERZ_STORE_IS_LIVE"),
+);
+
+if (sslCommerzIsLive && !serverUrl.startsWith("https://")) {
+  throw new Error(
+    "SERVER_URL must use HTTPS when SSLCOMMERZ_STORE_IS_LIVE is true.",
+  );
+}
+
+const sslCommerz = new SslCommerzProvider({
+  storeId: sslCommerzStoreId,
+  storePass: sslCommerzStorePass,
+  isLive: sslCommerzIsLive,
+  serverUrl,
+});
+
 export const env = Object.freeze({
-  port: readPort(),
+  port,
   mongodbUri,
   clientUrl,
   authServerUrl,
+  serverUrl,
+  sslCommerz,
 });

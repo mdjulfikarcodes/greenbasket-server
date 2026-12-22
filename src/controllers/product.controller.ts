@@ -16,10 +16,14 @@ import {
   parseUpdateProductInput,
   type CreateProductInput,
   type ProductListQuery,
+  type ProductSort,
   type UpdateProductInput,
 } from "../validations/product.validation.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+const EFFECTIVE_PRICE_EXPRESSION = {
+  $ifNull: ["$discountedPrice", "$regularPrice"],
+};
 
 type AuthenticatedProductManager =
   | { role: "ADMIN" }
@@ -113,6 +117,22 @@ function createPagination(total: number, page: number, limit: number) {
   };
 }
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildProductSort(sort: ProductSort): Record<string, 1 | -1> {
+  if (sort === "price_asc") {
+    return { effectivePrice: 1, _id: 1 };
+  }
+
+  if (sort === "price_desc") {
+    return { effectivePrice: -1, _id: 1 };
+  }
+
+  return { createdAt: -1, _id: 1 };
+}
+
 function buildProductFilter(
   query: ProductListQuery,
   activeStoreIds: ObjectId[],
@@ -132,15 +152,18 @@ function buildProductFilter(
   }
 
   if (query.minPrice !== undefined || query.maxPrice !== undefined) {
-    const effectivePrice = { $ifNull: ["$discountedPrice", "$regularPrice"] };
     const priceExpressions: Record<string, unknown>[] = [];
 
     if (query.minPrice !== undefined) {
-      priceExpressions.push({ $gte: [effectivePrice, query.minPrice] });
+      priceExpressions.push({
+        $gte: [EFFECTIVE_PRICE_EXPRESSION, query.minPrice],
+      });
     }
 
     if (query.maxPrice !== undefined) {
-      priceExpressions.push({ $lte: [effectivePrice, query.maxPrice] });
+      priceExpressions.push({
+        $lte: [EFFECTIVE_PRICE_EXPRESSION, query.maxPrice],
+      });
     }
 
     filter.$expr =
@@ -150,7 +173,10 @@ function buildProductFilter(
   }
 
   if (query.search) {
-    filter.$text = { $search: query.search };
+    filter.productName = {
+      $regex: escapeRegexLiteral(query.search),
+      $options: "i",
+    };
   }
 
   return filter;
@@ -225,15 +251,32 @@ export const getProducts: RequestHandler = async (
     const filter = buildProductFilter(query, activeStoreIds);
     const products = getProductsCollection();
     const skip = (query.page - 1) * query.limit;
+    const productDocumentsPromise =
+      query.sort === "newest"
+        ? products
+            .find(filter)
+            .sort(buildProductSort(query.sort))
+            .skip(skip)
+            .limit(query.limit)
+            .toArray()
+        : products
+            .aggregate<ProductDocument>([
+              { $match: filter },
+              {
+                $addFields: {
+                  effectivePrice: EFFECTIVE_PRICE_EXPRESSION,
+                },
+              },
+              { $sort: buildProductSort(query.sort) },
+              { $skip: skip },
+              { $limit: query.limit },
+              { $project: { effectivePrice: 0 } },
+            ])
+            .toArray();
 
     const [total, productDocuments] = await Promise.all([
       products.countDocuments(filter),
-      products
-        .find(filter)
-        .sort({ createdAt: -1, _id: 1 })
-        .skip(skip)
-        .limit(query.limit)
-        .toArray(),
+      productDocumentsPromise,
     ]);
 
     const data = await populateProducts(productDocuments);

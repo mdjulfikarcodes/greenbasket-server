@@ -12,6 +12,7 @@ import { categoryRouter } from "./routes/category.routes.js";
 import { dashboardRouter } from "./routes/dashboard.routes.js";
 import { healthRouter } from "./routes/health.routes.js";
 import { orderRouter } from "./routes/order.routes.js";
+import { paymentRouter } from "./routes/payment.routes.js";
 import { productRouter } from "./routes/product.routes.js";
 import { storeRouter } from "./routes/store.routes.js";
 
@@ -44,6 +45,7 @@ app.use("/api", adminTransactionRouter);
 app.use("/api", storeRouter);
 app.use("/api", cartRouter);
 app.use("/api", orderRouter);
+app.use("/api", paymentRouter);
 app.use("/api", dashboardRouter);
 
 const notFoundHandler: RequestHandler = (request, response) => {

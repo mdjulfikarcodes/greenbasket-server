@@ -13,6 +13,12 @@ export const transactionIndexes: readonly IndexDescription[] = [
   },
   { key: { orderId: 1 }, name: "transactions_order_id_idx" },
   {
+    key: { orderId: 1 },
+    name: "transactions_order_pending_unique_idx",
+    unique: true,
+    partialFilterExpression: { paymentStatus: "PENDING" },
+  },
+  {
     key: { customerId: 1, transactionTime: -1 },
     name: "transactions_customer_time_idx",
   },

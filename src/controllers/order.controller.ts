@@ -24,6 +24,11 @@ import type { StoreDocument } from "../types/store.types.js";
 import { HttpError, mapMongoError } from "../utils/http-error.js";
 import { runWithTransaction } from "../utils/mongo-transaction.js";
 import {
+  collectRestorationAdjustments,
+  restoreOrderStock,
+  type StockAdjustment,
+} from "../utils/order-stock.js";
+import {
   assertEmptyRequestBody,
   assertNoQueryParameters,
 } from "../validations/cart.validation.js";
@@ -78,11 +83,6 @@ interface OrderResponse {
   orderStatus: OrderStatus;
   createdAt: Date;
   updatedAt: Date;
-}
-
-interface StockAdjustment {
-  productId: ObjectId;
-  quantity: number;
 }
 
 type OrderOwnershipScope =
@@ -370,72 +370,6 @@ async function restoreCompensatedStock(
   }
 }
 
-function collectRestorationAdjustments(
-  order: OrderDocument,
-): StockAdjustment[] {
-  const quantitiesByProduct = new Map<string, StockAdjustment>();
-
-  for (const item of order.items) {
-    if (
-      !(item.productId instanceof ObjectId) ||
-      !Number.isSafeInteger(item.quantity) ||
-      item.quantity < 1
-    ) {
-      continue;
-    }
-
-    const key = item.productId.toHexString();
-    const existing = quantitiesByProduct.get(key);
-    const nextQuantity = (existing?.quantity ?? 0) + item.quantity;
-
-    if (!Number.isSafeInteger(nextQuantity)) {
-      throw new HttpError(
-        409,
-        "Order quantities are invalid for stock restoration.",
-      );
-    }
-
-    quantitiesByProduct.set(key, {
-      productId: item.productId,
-      quantity: nextQuantity,
-    });
-  }
-
-  return [...quantitiesByProduct.values()];
-}
-
-async function restoreOrderStock(
-  order: OrderDocument,
-  now: Date,
-  session: ClientSession | undefined,
-): Promise<void> {
-  const adjustments = collectRestorationAdjustments(order);
-
-  if (adjustments.length === 0) {
-    return;
-  }
-
-  const sessionOptions = session ? { session } : {};
-  const products = getProductsCollection();
-
-  for (const adjustment of adjustments) {
-    const update = await products.updateOne(
-      { _id: adjustment.productId },
-      {
-        $inc: { stockQuantity: adjustment.quantity },
-        $set: { updatedAt: now },
-      },
-      sessionOptions,
-    );
-
-    if (update.matchedCount !== 1) {
-      console.warn(
-        `[orders] Skipped stock restoration because product ${adjustment.productId.toHexString()} no longer exists.`,
-      );
-    }
-  }
-}
-
 async function createOrderOperation(
   customerId: ObjectId,
   input: CreateOrderInput,
@@ -571,6 +505,7 @@ async function createOrderOperation(
   const orders = getOrdersCollection();
   const decrementedStock: StockAdjustment[] = [];
   let orderInserted = false;
+  const clearsCartOnCreation = input.paymentMethod === "CASH_ON_DELIVERY";
 
   try {
     for (const item of order.items) {
@@ -590,26 +525,32 @@ async function createOrderOperation(
     await orders.insertOne(order, sessionOptions);
     orderInserted = true;
 
-    const clearance = await carts.updateOne(
-      {
-        _id: cart._id,
-        customerId,
-        updatedAt: cart.updatedAt,
-      },
-      {
-        $set: {
-          items: [],
-          updatedAt: now,
+    // Cash on delivery keeps the existing checkout behavior of clearing the
+    // cart on order placement. Online payment defers cart clearing until the
+    // payment is verified as successful in the callback step; stock has
+    // already been reserved by the decrement above.
+    if (clearsCartOnCreation) {
+      const clearance = await carts.updateOne(
+        {
+          _id: cart._id,
+          customerId,
+          updatedAt: cart.updatedAt,
         },
-      },
-      sessionOptions,
-    );
-
-    if (clearance.matchedCount !== 1) {
-      throw new HttpError(
-        409,
-        "Cart changed while placing the order. Please try again.",
+        {
+          $set: {
+            items: [],
+            updatedAt: now,
+          },
+        },
+        sessionOptions,
       );
+
+      if (clearance.matchedCount !== 1) {
+        throw new HttpError(
+          409,
+          "Cart changed while placing the order. Please try again.",
+        );
+      }
     }
 
     return order;
