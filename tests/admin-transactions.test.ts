@@ -2,26 +2,81 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Server } from "node:http";
 
-import { ObjectId, type Db } from "mongodb";
+import dotenv from "dotenv";
+import { MongoClient, ObjectId, type Db } from "mongodb";
 
-import { app } from "../src/app.js";
-import { env } from "../src/config/env.js";
-import {
-  closeDatabaseConnection,
-  connectToDatabase,
-} from "../src/config/db.js";
-import { initializeDatabaseCollections } from "../src/models/index.js";
 import type { PaymentMethod, PaymentStatus } from "../src/constants/domain.js";
 
 const RUN_ID = `${Date.now()}`;
 const PASSWORD = "TestPass123";
 const TEST_PREFIX = `admintransactions-${RUN_ID}`;
 
+dotenv.config({ quiet: true });
+
+function resolveDatabaseName(uri: string): string {
+  const match = /^mongodb(?:\+srv)?:\/\/[^/]+\/([^?]+)/.exec(uri);
+
+  if (!match?.[1]) {
+    return "greenbasket";
+  }
+
+  try {
+    const name = decodeURIComponent(match[1]).trim();
+    return name || "greenbasket";
+  } catch {
+    return "greenbasket";
+  }
+}
+
+function withDatabaseName(uri: string, name: string): string {
+  const schemeEnd = uri.indexOf("://");
+  assert.notEqual(schemeEnd, -1, "MONGODB_URI must use a mongodb scheme.");
+
+  const authorityStart = schemeEnd + 3;
+  const slashIndex = uri.indexOf("/", authorityStart);
+  const queryIndex = uri.indexOf("?", authorityStart);
+  const authorityEnd =
+    slashIndex === -1
+      ? queryIndex === -1
+        ? uri.length
+        : queryIndex
+      : queryIndex !== -1 && queryIndex < slashIndex
+        ? queryIndex
+        : slashIndex;
+  const prefix = uri.slice(0, authorityEnd);
+  const query = queryIndex === -1 ? "" : uri.slice(queryIndex);
+
+  return `${prefix}/${encodeURIComponent(name)}${query}`;
+}
+
+const developmentMongodbUri = process.env.MONGODB_URI?.trim();
+assert.ok(
+  developmentMongodbUri,
+  "Missing required environment variable: MONGODB_URI",
+);
+const developmentDatabaseName = resolveDatabaseName(developmentMongodbUri);
+const testDatabaseName = `greenbasket_test_admin_${Date.now().toString(36)}_${process.pid.toString(36)}`;
+process.env.MONGODB_URI = withDatabaseName(
+  developmentMongodbUri,
+  testDatabaseName,
+);
+
+const { app } = await import("../src/app.js");
+const { env } = await import("../src/config/env.js");
+const {
+  closeDatabaseConnection,
+  connectToDatabase,
+} = await import("../src/config/db.js");
+const { initializeDatabaseCollections } = await import("../src/models/index.js");
+
 let db: Db;
+let devClient: MongoClient | null = null;
+let devDb: Db | null = null;
 let server: Server;
 let apiBase = "";
 
 const createdUserIds: ObjectId[] = [];
+const createdUserEmails: string[] = [];
 const createdOrderIds: ObjectId[] = [];
 const createdTransactionIds: string[] = [];
 
@@ -59,6 +114,7 @@ async function createAuthAccount(
   role: "NORMAL_USER" | "STORE_MANAGER",
 ): Promise<AuthAccount> {
   const email = `${TEST_PREFIX}-${label}@example.com`;
+  createdUserEmails.push(email);
   const origin = new URL(env.authServerUrl).origin;
   const signUpResponse = await fetch(
     `${env.authServerUrl}/api/auth/sign-up/email`,
@@ -105,12 +161,14 @@ async function createAuthAccount(
   }
 
   assert.ok(cookie, `No session cookie returned for ${label}`);
+  assert.ok(devDb, "Development database connection is not initialized.");
 
-  const user = await db
+  const user = await devDb
     .collection("user")
-    .findOne<{ _id: ObjectId }>({ email });
+    .findOne<Record<string, unknown> & { _id: ObjectId }>({ email });
   assert.ok(user, `User document missing for ${label}`);
   createdUserIds.push(user._id);
+  await db.collection("user").insertOne({ ...user });
 
   return { id: user._id, email, cookie };
 }
@@ -217,7 +275,7 @@ async function snapshotCounts(): Promise<Record<string, number>> {
   return counts;
 }
 
-async function cleanup(): Promise<void> {
+async function cleanupTestRecords(): Promise<void> {
   if (!db) return;
 
   await db.collection("transactions").deleteMany({
@@ -241,24 +299,74 @@ async function cleanup(): Promise<void> {
   await db.collection("user").deleteMany({ _id: { $in: createdUserIds } });
   await db.collection("verification").deleteMany({
     $or: [
-      { identifier: { $regex: TEST_PREFIX } },
-      { value: { $regex: TEST_PREFIX } },
+      { identifier: { $regex: `^${TEST_PREFIX}` } },
+      { value: { $regex: `^${TEST_PREFIX}` } },
+    ],
+  });
+}
+
+async function cleanupDevAuthRecords(): Promise<void> {
+  if (!devDb) return;
+
+  const devUsers = await devDb
+    .collection<{ _id: ObjectId }>("user")
+    .find(
+      {
+        $or: [
+          { _id: { $in: createdUserIds } },
+          { email: { $in: createdUserEmails } },
+        ],
+      },
+      { projection: { _id: 1 } },
+    )
+    .toArray();
+  const userIds = [
+    ...new Set([
+      ...createdUserIds,
+      ...devUsers.map((user) => user._id),
+    ]),
+  ];
+
+  await devDb.collection("session").deleteMany({ userId: { $in: userIds } });
+  await devDb.collection("account").deleteMany({ userId: { $in: userIds } });
+  await devDb.collection("user").deleteMany({
+    $or: [
+      { _id: { $in: userIds } },
+      { email: { $in: createdUserEmails } },
+    ],
+  });
+  await devDb.collection("verification").deleteMany({
+    $or: [
+      { identifier: { $in: createdUserEmails } },
+      { identifier: { $regex: `^${TEST_PREFIX}` } },
+      { value: { $regex: `^${TEST_PREFIX}` } },
     ],
   });
 }
 
 test("admin manage transactions APIs", async (t) => {
-  db = await connectToDatabase();
-  await initializeDatabaseCollections(db);
-  const baselineCounts = await snapshotCounts();
-
-  server = app.listen(0, "127.0.0.1");
-  await new Promise<void>((resolve) => server.once("listening", resolve));
-  const address = server.address();
-  assert.ok(address && typeof address === "object");
-  apiBase = `http://127.0.0.1:${address.port}/api`;
+  let baselineCounts: Record<string, number> | null = null;
+  let cleanupError: unknown;
 
   try {
+    devClient = new MongoClient(developmentMongodbUri, {
+      appName: "greenbasket-server-admin-transactions-test",
+      connectTimeoutMS: 10_000,
+      serverSelectionTimeoutMS: 10_000,
+    });
+    await devClient.connect();
+    devDb = devClient.db(developmentDatabaseName);
+
+    db = await connectToDatabase();
+    await initializeDatabaseCollections(db);
+    baselineCounts = await snapshotCounts();
+
+    server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    apiBase = `http://127.0.0.1:${address.port}/api`;
+
     const admin = await createAuthAccount("admin", "NORMAL_USER");
     await db
       .collection("user")
@@ -582,14 +690,56 @@ test("admin manage transactions APIs", async (t) => {
       assert.deepEqual(transactionsAfter, transactionsBefore);
     });
   } finally {
-    await cleanup();
-    const finalCounts = await snapshotCounts();
-    assert.deepEqual(finalCounts, baselineCounts);
-    if (server) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-      });
+    try {
+      if (db && baselineCounts) {
+        await cleanupTestRecords();
+        const finalCounts = await snapshotCounts();
+        assert.deepEqual(finalCounts, baselineCounts);
+      }
+    } catch (error) {
+      cleanupError = error;
     }
-    await closeDatabaseConnection();
+
+    try {
+      await cleanupDevAuthRecords();
+    } catch (error) {
+      cleanupError ??= error;
+    }
+
+    try {
+      if (server) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+    } catch (error) {
+      cleanupError ??= error;
+    }
+
+    try {
+      if (db) {
+        await db.dropDatabase();
+      }
+    } catch (error) {
+      cleanupError ??= error;
+    }
+
+    try {
+      await closeDatabaseConnection();
+    } catch (error) {
+      cleanupError ??= error;
+    }
+
+    try {
+      if (devClient) {
+        await devClient.close();
+      }
+    } catch (error) {
+      cleanupError ??= error;
+    }
+
+    if (cleanupError) {
+      throw cleanupError;
+    }
   }
 });

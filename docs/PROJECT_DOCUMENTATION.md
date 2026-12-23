@@ -2398,7 +2398,35 @@ No separate settlement path was added. Verified flat `FAILED` results flow throu
 - `npm run test:checkout` — passed (6/6).
 - `npm run test:customer-orders` — passed (7/7).
 - `npm run test:order-stock` — passed (9/9).
-- `npm run test:admin-transactions` — failed in the shared development database because the suite assumes the `transactions` collection contains only its 5 seeded records. Four pre-existing real/sandbox transactions (`2 PENDING`, `2 PAID`) were present, producing observed totals of `9` instead of `5` and `PENDING` count `3` instead of `1`. This is unrelated to the parser change; existing records were not modified under the task restrictions.
+- `npm run test:admin-transactions` — failed at Step 9B in the shared development database because the suite assumes the `transactions` collection contains only its 5 seeded records; four pre-existing real/sandbox transactions produced observed totals different from the seeded data. The suite was isolated in Step 9C (see §24); existing records were not modified.
 - `npm run typecheck` and `npm run build` — passed.
 - `git diff --check` — passed.
 - ESLint/lint — unavailable (no ESLint dependency, config, or script in the backend project); no packages were installed.
+
+---
+
+## 24. Admin Transactions Test Isolation Fix (Step 9C)
+
+### Summary
+
+`tests/admin-transactions.test.ts` previously ran against the shared development database and assumed the `transactions` collection contained only its five seeded records. Pre-existing development transactions made totals, pagination, and payment-status filters non-deterministic.
+
+The test now runs the backend application against a unique temporary MongoDB database (`greenbasket_test_admin_<timestamp>_<pid>`) via a test-only `MONGODB_URI` override before the app modules are imported. The existing dev database connection is used only to look up and clean up the temporary Better Auth accounts this test itself creates through the auth server; the created user documents are copied into the isolated test database for session resolution. No production transaction or settlement code changed.
+
+Cleanup deletes only test-created transactions, orders, users, sessions, accounts, and verification records in the respective databases, then drops the temporary test database. Existing development orders, transactions, carts, stock, `.env`, and credentials are not modified. All tests use mocked or temporary local resources; no SSLCommerz APIs are called.
+
+### Files
+
+- Modified: `tests/admin-transactions.test.ts` — isolated test database setup, temporary auth account mirroring, test-scoped cleanup, and temporary database teardown.
+- Modified: `docs/PROJECT_DOCUMENTATION.md` — documented the test isolation fix and verification results.
+
+### Tests and Verification
+
+- `npm run test:admin-transactions` — passed repeatedly (`8/8` subtests each run, including the empty-collection case against the clean isolated database); no temporary test databases or test auth records remained afterward.
+- `npm run test:payment-callbacks` — passed (`10/10`, all SSLCommerz requests mocked).
+- `npm run test:payments` — passed (`9/9`).
+- `npm run test:checkout` — passed (`6/6`).
+- `npm run test:customer-orders` — passed (`7/7`).
+- `npm run test:order-stock` — passed (`9/9`).
+- `npm run typecheck` and `npm run build` — passed.
+- `git diff --check` — passed.
