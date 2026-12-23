@@ -619,69 +619,21 @@ export async function validateSslCommerzPayment(input: {
  * for failed/cancelled callbacks and never trusts callback-supplied status,
  * amount, currency, signature, or identity fields.
  */
-export async function verifySslCommerzTransactionStatus(input: {
-  transactionId: string;
-  expectedAmount: number;
-}): Promise<SslCommerzTransactionStatusResult> {
-  const url = new URL(env.sslCommerz.endpoints.transactionStatusUrl);
-  url.searchParams.set("tran_id", input.transactionId);
-  url.searchParams.set("store_id", env.sslCommerz.storeId);
-  url.searchParams.set("store_passwd", env.sslCommerz.storePass);
-  url.searchParams.set("format", "json");
+function isFlatTransactionStatusResponse(
+  body: Record<string, unknown>,
+): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(body, "tran_id") &&
+    Object.prototype.hasOwnProperty.call(body, "status") &&
+    Object.prototype.hasOwnProperty.call(body, "amount") &&
+    Object.prototype.hasOwnProperty.call(body, "currency")
+  );
+}
 
-  const fetched = await fetchSslCommerzJson(url);
-
-  if (!fetched.ok) {
-    return { outcome: "unavailable", reason: fetched.reason };
-  }
-
-  const body = fetched.body;
-  let records: unknown[];
-
-  if (Array.isArray(body.element)) {
-    records = body.element;
-  } else if (body.element !== undefined) {
-    return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
-  } else if (
-    body.no_of_trans_found === 0 ||
-    body.no_of_trans_found === "0" ||
-    (typeof body.status === "string" &&
-      ["INVALID_TRANSACTION", "NOT_FOUND"].includes(
-        body.status.trim().toUpperCase(),
-      ))
-  ) {
-    return { outcome: "rejected", reason: "TRANSACTION_NOT_FOUND" };
-  } else {
-    return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
-  }
-
-  if (records.length === 0) {
-    return { outcome: "rejected", reason: "TRANSACTION_NOT_FOUND" };
-  }
-
-  const matchingRecords = records.filter((record) => {
-    if (!isRecord(record)) {
-      return false;
-    }
-
-    const tranId = parseProviderToken(record.tran_id);
-    return tranId.ok && tranId.value === input.transactionId;
-  });
-
-  if (matchingRecords.length === 0) {
-    return { outcome: "rejected", reason: "TRAN_ID_MISMATCH" };
-  }
-
-  if (matchingRecords.length !== 1) {
-    return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
-  }
-
-  const record = matchingRecords[0];
-
-  if (!isRecord(record)) {
-    return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
-  }
-
+function verifyTransactionStatusRecord(
+  record: Record<string, unknown>,
+  input: { transactionId: string; expectedAmount: number },
+): SslCommerzTransactionStatusResult {
   const status = normalizeProviderStatus(record.status);
 
   if (status === null) {
@@ -748,4 +700,84 @@ export async function verifySslCommerzTransactionStatus(input: {
       ...(gatewayPaymentTime !== undefined ? { gatewayPaymentTime } : {}),
     },
   };
+}
+
+export async function verifySslCommerzTransactionStatus(input: {
+  transactionId: string;
+  expectedAmount: number;
+}): Promise<SslCommerzTransactionStatusResult> {
+  const url = new URL(env.sslCommerz.endpoints.transactionStatusUrl);
+  url.searchParams.set("tran_id", input.transactionId);
+  url.searchParams.set("store_id", env.sslCommerz.storeId);
+  url.searchParams.set("store_passwd", env.sslCommerz.storePass);
+  url.searchParams.set("format", "json");
+
+  const fetched = await fetchSslCommerzJson(url);
+
+  if (!fetched.ok) {
+    return { outcome: "unavailable", reason: fetched.reason };
+  }
+
+  const body = fetched.body;
+  let record: Record<string, unknown>;
+
+  if (Array.isArray(body.element)) {
+    const records = body.element;
+
+    if (records.length === 0) {
+      return { outcome: "rejected", reason: "TRANSACTION_NOT_FOUND" };
+    }
+
+    const matchingRecords = records.filter((candidate) => {
+      if (!isRecord(candidate)) {
+        return false;
+      }
+
+      const tranId = parseProviderToken(candidate.tran_id);
+      return tranId.ok && tranId.value === input.transactionId;
+    });
+
+    if (matchingRecords.length === 0) {
+      return { outcome: "rejected", reason: "TRAN_ID_MISMATCH" };
+    }
+
+    if (matchingRecords.length !== 1) {
+      return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
+    }
+
+    const matchedRecord = matchingRecords[0];
+
+    if (!isRecord(matchedRecord)) {
+      return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
+    }
+
+    record = matchedRecord;
+  } else if (body.element !== undefined) {
+    return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
+  } else if (
+    body.no_of_trans_found === 0 ||
+    body.no_of_trans_found === "0" ||
+    (typeof body.status === "string" &&
+      ["INVALID_TRANSACTION", "NOT_FOUND"].includes(
+        body.status.trim().toUpperCase(),
+      ))
+  ) {
+    return { outcome: "rejected", reason: "TRANSACTION_NOT_FOUND" };
+  } else if (isFlatTransactionStatusResponse(body)) {
+    const tranId = parseProviderToken(body.tran_id);
+
+    if (!tranId.ok || tranId.value === undefined) {
+      return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
+    }
+
+    if (tranId.value !== input.transactionId) {
+      return { outcome: "rejected", reason: "TRAN_ID_MISMATCH" };
+    }
+
+    record = body;
+  } else {
+    return { outcome: "unavailable", reason: "INVALID_RESPONSE" };
+  }
+
+  return verifyTransactionStatusRecord(record, input);
 }

@@ -447,6 +447,24 @@ function statusResponseFor(
   });
 }
 
+function flatStatusResponseFor(
+  scenario: PaymentScenario,
+  status: string,
+  overrides: Record<string, unknown> = {},
+): Response {
+  return jsonResponse({
+    status,
+    tran_id: scenario.transactionId,
+    amount: scenario.totalPayable.toFixed(2),
+    currency: "BDT",
+    bank_tran_id: `${TEST_PREFIX}-FLAT-BANK-STATUS`,
+    risk_level: "0",
+    tran_date: "2026-12-22 10:00:00",
+    validated_on: "2026-12-22 10:00:05",
+    ...overrides,
+  });
+}
+
 function assertValidationCall(call: MockSslCommerzCall, valId: string): void {
   const parsed = new URL(call.url);
   const expected = new URL(env.sslCommerz.endpoints.validationUrl);
@@ -1113,6 +1131,212 @@ test("payment callback verification and settlement", async (t) => {
     );
 
     await t.test(
+      "verifies flat merchant transaction status responses and rejects malformed or mismatched flat responses",
+      async () => {
+        const flatFailureScenario = await createScenario();
+        calls.length = 0;
+        mockHandler = async (call) => {
+          assertStatusCall(call, flatFailureScenario.transactionId);
+          return flatStatusResponseFor(flatFailureScenario, "FAILED");
+        };
+
+        const flatFailure = await postForm("/payments/fail", {
+          tran_id: flatFailureScenario.transactionId,
+          // Tampered callback fields must be ignored.
+          status: "VALID",
+          amount: "1.00",
+          currency: "USD",
+          risk_level: "1",
+          verify_sign: "forged-flat",
+        });
+        assertBrowserRedirect(
+          flatFailure,
+          "failed",
+          flatFailureScenario.transactionId,
+        );
+        assert.equal(calls.length, 1);
+        assertStatusCall(calls[0]!, flatFailureScenario.transactionId);
+
+        const flatTransaction = await getTransaction(
+          flatFailureScenario.transactionInternalId,
+        );
+        assert.ok(flatTransaction);
+        assert.equal(flatTransaction.paymentStatus, "FAILED");
+        assert.equal(flatTransaction.gatewayStatus, "FAILED");
+        assert.equal(flatTransaction.verificationStatus, "VERIFIED_FAILURE");
+        assert.equal(flatTransaction.riskLevel, 0);
+        assert.equal(flatTransaction.valId, undefined);
+        assert.equal(
+          flatTransaction.bankTranId,
+          `${TEST_PREFIX}-FLAT-BANK-STATUS`,
+        );
+        assert.equal(
+          flatTransaction.verifiedAmount,
+          flatFailureScenario.totalPayable,
+        );
+        assert.equal(flatTransaction.verifiedCurrency, "BDT");
+        assert.ok(flatTransaction.verifiedAt instanceof Date);
+        assert.ok(flatTransaction.gatewayPaymentTime instanceof Date);
+        const flatUpdatedAt = flatTransaction.updatedAt as Date;
+
+        const flatOrder = await getOrder(flatFailureScenario.orderId);
+        assert.ok(flatOrder);
+        assert.equal(flatOrder.paymentStatus, "FAILED");
+        assert.equal(flatOrder.orderStatus, "CANCELLED");
+        assert.equal(
+          await getProductStock(flatFailureScenario.items[0]!.productId),
+          10,
+        );
+        assert.equal(
+          (await getCartItems(flatFailureScenario.customerId))[0]!.quantity,
+          2,
+        );
+
+        // Duplicate browser/IPN callbacks and a late success must preserve the
+        // finalized flat failure without provider calls or extra stock restoration.
+        const duplicateBrowser = await postForm("/payments/fail", {
+          tran_id: flatFailureScenario.transactionId,
+          status: "VALID",
+        });
+        assertBrowserRedirect(
+          duplicateBrowser,
+          "failed",
+          flatFailureScenario.transactionId,
+        );
+        const duplicateIpn = await postForm("/payments/ipn", {
+          tran_id: flatFailureScenario.transactionId,
+          status: "VALID",
+        });
+        assert.equal(duplicateIpn.status, 200, duplicateIpn.text);
+        assert.equal(
+          duplicateIpn.body.message,
+          "Payment transaction has already been finalized.",
+        );
+        assertNoRedirect(duplicateIpn);
+        const lateSuccess = await postForm("/payments/success", {
+          tran_id: flatFailureScenario.transactionId,
+          val_id: `${TEST_PREFIX}-LATE-FLAT-VAL`,
+          status: "VALID",
+        });
+        assertBrowserRedirect(
+          lateSuccess,
+          "failed",
+          flatFailureScenario.transactionId,
+        );
+        assert.equal(calls.length, 1);
+        assert.equal(
+          await getProductStock(flatFailureScenario.items[0]!.productId),
+          10,
+        );
+        const flatTransactionAfter = await getTransaction(
+          flatFailureScenario.transactionInternalId,
+        );
+        assert.equal(flatTransactionAfter?.paymentStatus, "FAILED");
+        assert.equal(
+          (flatTransactionAfter?.updatedAt as Date).getTime(),
+          flatUpdatedAt.getTime(),
+        );
+
+        const flatCases: Array<{
+          label: string;
+          overrides: Record<string, unknown>;
+          expectedStatus: number;
+        }> = [
+          {
+            label: "mismatched transaction ID",
+            overrides: { tran_id: "other-flat-transaction-id" },
+            expectedStatus: 409,
+          },
+          {
+            label: "mismatched amount",
+            overrides: { amount: "199.99" },
+            expectedStatus: 409,
+          },
+          {
+            label: "mismatched currency",
+            overrides: { currency: "USD" },
+            expectedStatus: 409,
+          },
+          {
+            label: "unknown provider status",
+            overrides: { status: "PENDING" },
+            expectedStatus: 409,
+          },
+          {
+            label: "missing transaction ID",
+            overrides: { tran_id: undefined },
+            expectedStatus: 502,
+          },
+          {
+            label: "missing status",
+            overrides: { status: undefined },
+            expectedStatus: 502,
+          },
+          {
+            label: "missing amount",
+            overrides: { amount: undefined },
+            expectedStatus: 502,
+          },
+          {
+            label: "missing currency",
+            overrides: { currency: undefined },
+            expectedStatus: 502,
+          },
+          {
+            label: "malformed amount",
+            overrides: { amount: "not-a-decimal" },
+            expectedStatus: 502,
+          },
+        ];
+
+        for (const testCase of flatCases) {
+          const scenario = await createScenario();
+          calls.length = 0;
+          mockHandler = async (call) => {
+            assertStatusCall(call, scenario.transactionId);
+            return flatStatusResponseFor(scenario, "FAILED", testCase.overrides);
+          };
+
+          const response = await postForm("/payments/fail", {
+            tran_id: scenario.transactionId,
+            status: "FAILED",
+          });
+          assert.equal(
+            response.status,
+            testCase.expectedStatus,
+            `${testCase.label}: ${response.text}`,
+          );
+          assertNoRedirect(response);
+          assert.equal(calls.length, 1, testCase.label);
+          const transaction = await getTransaction(
+            scenario.transactionInternalId,
+          );
+          assert.ok(transaction);
+          assert.equal(transaction.paymentStatus, "PENDING", testCase.label);
+          assert.equal(
+            transaction.verificationStatus,
+            undefined,
+            testCase.label,
+          );
+          const order = await getOrder(scenario.orderId);
+          assert.ok(order);
+          assert.equal(order.paymentStatus, "PENDING", testCase.label);
+          assert.equal(order.orderStatus, "PENDING", testCase.label);
+          assert.equal(
+            await getProductStock(scenario.items[0]!.productId),
+            8,
+            testCase.label,
+          );
+          assert.equal(
+            (await getCartItems(scenario.customerId))[0]!.quantity,
+            2,
+            testCase.label,
+          );
+        }
+      },
+    );
+
+    await t.test(
       "rejects non-failure status API results and mismatched failure status responses without mutation",
       async () => {
         const scenariosAndResponses: Array<{
@@ -1155,6 +1379,41 @@ test("payment callback verification and settlement", async (t) => {
             path: "/payments/fail",
             makeResponse: (scenario) =>
               statusResponseFor(scenario, "FAILED", { currency: "USD" }),
+            expectedStatus: 409,
+          },
+          {
+            label: "empty element status response",
+            path: "/payments/fail",
+            makeResponse: () =>
+              jsonResponse({
+                APIConnect: "DONE",
+                no_of_trans_found: 0,
+                element: [],
+              }),
+            expectedStatus: 409,
+          },
+          {
+            label: "zero-count status response",
+            path: "/payments/cancel",
+            makeResponse: () =>
+              jsonResponse({ APIConnect: "DONE", no_of_trans_found: 0 }),
+            expectedStatus: 409,
+          },
+          {
+            label: "provider INVALID_TRANSACTION status response",
+            path: "/payments/fail",
+            makeResponse: () =>
+              jsonResponse({
+                APIConnect: "DONE",
+                status: "INVALID_TRANSACTION",
+              }),
+            expectedStatus: 409,
+          },
+          {
+            label: "provider NOT_FOUND status response",
+            path: "/payments/cancel",
+            makeResponse: () =>
+              jsonResponse({ APIConnect: "DONE", status: "NOT_FOUND" }),
             expectedStatus: 409,
           },
           {

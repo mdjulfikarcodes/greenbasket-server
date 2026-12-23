@@ -2221,9 +2221,10 @@ No frontend file, `.env` value, or unrelated API was changed, no packages were i
 
 2. **Merchant Transaction Status API** (`GET {baseUrl}/validator/api/merchantTransIDvalidationAPI.php?tran_id=...&store_id=...&store_passwd=...&format=json`):
    - Used for fail/cancel callbacks and IPN flows without a usable success validation.
-   - Reads the `element` record(s), requires exactly one record matching the local `tran_id`, and validates amount and `BDT` currency.
-   - Accepts statuses `VALID`, `VALIDATED`, `FAILED`, and `CANCELLED` (`CANCELED` is normalized to `CANCELLED`); other statuses are rejected.
-   - `no_of_trans_found: 0`, an empty `element`, or provider `INVALID_TRANSACTION`/`NOT_FOUND` responses map to `TRANSACTION_NOT_FOUND` and return `409`.
+   - Supports both response shapes returned by the official provider: the documented wrapped `element` array (requires exactly one record matching the local `tran_id`) and the flat single-transaction JSON object observed from the sandbox (for example for `FAILED` responses). A flat object is accepted only when top-level `tran_id`, `status`, `amount`, and `currency` are all present.
+   - For both shapes, validates `tran_id` against the local transaction ID, `amount` as a finite decimal matching the order `totalPayable`, and `currency` as `BDT`. Accepts statuses `VALID`, `VALIDATED`, `FAILED`, and `CANCELLED` (`CANCELED` is normalized to `CANCELLED`); unknown statuses are rejected with `UNSUPPORTED_TRANSACTION_STATUS` (`409`) and are never mapped to failure.
+   - Optional metadata (`risk_level`, `val_id`, `bank_tran_id`, `tran_date`/`validated_on`) uses the same strict validation for both shapes. Malformed optional values or incomplete flat objects with missing/malformed required fields return `INVALID_RESPONSE` (`502`) without mutation.
+   - `no_of_trans_found: 0`/`"0"`, an empty `element` array, or top-level provider `INVALID_TRANSACTION`/`NOT_FOUND` responses map to `TRANSACTION_NOT_FOUND` and return `409`.
    - Fail/cancel callbacks only settle failure when the verified provider status is `FAILED` or `CANCELLED`; a verified `VALID`/`VALIDATED` status returns `409` without mutation.
 
 ### IPN Flow
@@ -2294,13 +2295,14 @@ Verified details are stored in the existing `transactions` collection using opti
 
 ### Tests and Verification
 
-`npm run test:payment-callbacks` (`tests/payment-callbacks.test.ts`) — passed (9/9 tests and subtests) with every `sslcommerz.com`/`*.sslcommerz.com` request intercepted in-process by a fetch mock; no real provider request was made. Test data is removed and baseline collection counts are restored in cleanup. Covered:
+`npm run test:payment-callbacks` (`tests/payment-callbacks.test.ts`) — passed (10/10 tests and subtests) with every `sslcommerz.com`/`*.sslcommerz.com` request intercepted in-process by a fetch mock; no real provider request was made. Test data is removed and baseline collection counts are restored in cleanup. Covered:
 
 - Valid success callback: `303` redirect to `/dashboard/customer/payment/success` with only the safe `transactionId` query value after settlement, exact Order Validation API query/endpoint, ignored tampered callback fields (including attempted `redirect_url`/`return_url`), stored metadata (`valId`, `bankTranId`, risk/status/verified amount/currency/timestamps), transaction/order `PAID`, `orderStatus: CONFIRMED`, cart quantities cleared only for that customer's paid order quantities while unrelated/extra quantities and other carts are preserved, stock unchanged, and no secret leakage.
 - Invalid validation status, mismatched/unknown validation ID, mismatched `tran_id`, amount, and currency (`409`); invalid provider response body, HTTP failure, and timeout (`502`); all leave transaction/order/stock/cart untouched, return JSON errors with no redirect, and keep responses/logs secret-free.
 - `risk_level: 1` hold: `303` redirect to `/dashboard/customer/payment/pending`; transaction `PENDING`/`HELD_FOR_REVIEW`, order `PENDING`, cart/stock untouched; repeated success and late fail callbacks redirect `303` to pending without provider calls or writes.
 - Fail and cancel callbacks verified through the status API (tampered callback fields ignored): `303` redirects to `/dashboard/customer/payment/failed` and `/dashboard/customer/payment/cancelled` respectively, `FAILED`/`VERIFIED_FAILURE` and `CANCELLED`/`VERIFIED_CANCELLATION`, order `FAILED`/`CANCELLED`, multi-product stock restored exactly once before redirect, cart preserved; duplicate browser fail/cancel and late success redirect to the stored result without restoring again or overwriting terminal state.
 - Non-failure provider statuses (`VALID`/`VALIDATED` on fail/cancel), mismatched status IDs/amounts/currencies, status API HTTP errors/malformed responses return JSON errors without redirects and leave state untouched.
+- Flat Merchant Transaction Status API responses: a matching flat `FAILED` payload settles through the existing fail callback path (`303` redirect to the failed page, `FAILED`/`VERIFIED_FAILURE`, order `FAILED`/`CANCELLED`, stock restored exactly once, cart preserved); duplicate browser/IPN callbacks and a late success callback remain idempotent without additional provider calls or stock restoration. Flat payloads with mismatched `tran_id`/amount/currency or an unknown provider status return `409`; flat payloads with missing/malformed required fields return `502`; none mutate state. Empty `element` arrays, `no_of_trans_found: 0`, and provider `INVALID_TRANSACTION`/`NOT_FOUND` responses continue returning `409`; the wrapped `element` array tests remain covered.
 - IPN flows: validation-based success with tampered IPN fields, status-based failure without `val_id`, rejected-validation fallback to status verification for failure, rejected validation with provider-valid status still rejected, and missing validation ID on valid status (`409`); JSON responses remain redirect-free.
 - Duplicate and concurrent callbacks (`success` + `ipn`, `success` + `fail` races) preserve exactly-once state/cart/stock outcomes; duplicate success clears cart quantities once; browser callbacks redirect to the final stored result; late fail/cancel never overwrite verified success.
 - Malformed payloads (missing/repeated fields, empty body, query parameters including attempted redirect URLs) and unknown transactions return `400`/`404` JSON with zero provider calls, no redirect, and no mutation.
@@ -2366,3 +2368,37 @@ All paths are appended to the validated `env.clientUrl` (trailing slashes stripp
 - Sequential regression suites passed: `npm run test:payments` (9/9), `npm run test:checkout` (6/6), `npm run test:admin-transactions` (8/8), `npm run test:order-stock` (9/9), `npm run test:customer-orders` (7/7), `npm run test:products` (11/11).
 - `npx tsc --noEmit` and `npm run build` passed; `git diff --check` passed.
 - ESLint remains unavailable (no ESLint package/config/script); no packages were installed.
+
+---
+
+## 23. SSLCommerz Flat Transaction Status Response Fix (Step 9B)
+
+### Summary
+
+A controlled SSLCommerz sandbox `FAILED` payment exposed a response-parser mismatch. The official Merchant Transaction Status API returned HTTP `200` with a flat top-level transaction object (including `status: "FAILED"`, matching `tran_id`, `amount`, and `currency`), without an `element` array or `no_of_trans_found`. The previous parser rejected that shape as `INVALID_RESPONSE`, so fail and IPN callbacks returned `502` before the existing verified-failure settlement could run.
+
+`verifySslCommerzTransactionStatus` in `src/lib/sslcommerz-client.ts` now supports:
+
+- Existing documented `element` array responses, requiring exactly one matching local transaction record.
+- Existing not-found responses (`no_of_trans_found: 0`/`"0"`, empty `element` array, or top-level provider `INVALID_TRANSACTION`/`NOT_FOUND`).
+- Flat single-transaction responses only when top-level `tran_id`, `status`, `amount`, and `currency` are all present. Wrapped and flat records share the same strict validation of transaction identity, recognized provider status, finite decimal amount matching order `totalPayable`, `BDT` currency, and optional metadata. Incomplete or malformed flat payloads return `unavailable` (`INVALID_RESPONSE`, HTTP `502`); mismatched values are rejected (`409`); unknown valid-shaped statuses return `UNSUPPORTED_TRANSACTION_STATUS` (`409`) and are never mapped to failure.
+
+No separate settlement path was added. Verified flat `FAILED` results flow through the existing `settleVerifiedSslCommerzPaymentFailure` logic, preserving order-cancellation eligibility, once-only stock restoration, cart preservation, idempotency/concurrency claims, and browser redirect behavior. No `.env`, credentials, frontend files, or existing order/transaction/stock/cart records were changed; all automated tests mock provider calls.
+
+### Files
+
+- Modified: `src/lib/sslcommerz-client.ts` — flat transaction status response recognition plus shared strict status-record validation.
+- Modified: `tests/payment-callbacks.test.ts` — flat `FAILED` settlement and idempotency coverage, flat mismatch/missing-field/unknown-status rejection coverage, and wrapped/not-found response compatibility coverage.
+- Modified: `docs/PROJECT_DOCUMENTATION.md` — corrected response handling and test coverage documentation.
+
+### Tests and Verification
+
+- `npm run test:payment-callbacks` — passed (10/10 tests and subtests; all SSLCommerz requests mocked in-process).
+- `npm run test:payments` — passed (9/9).
+- `npm run test:checkout` — passed (6/6).
+- `npm run test:customer-orders` — passed (7/7).
+- `npm run test:order-stock` — passed (9/9).
+- `npm run test:admin-transactions` — failed in the shared development database because the suite assumes the `transactions` collection contains only its 5 seeded records. Four pre-existing real/sandbox transactions (`2 PENDING`, `2 PAID`) were present, producing observed totals of `9` instead of `5` and `PENDING` count `3` instead of `1`. This is unrelated to the parser change; existing records were not modified under the task restrictions.
+- `npm run typecheck` and `npm run build` — passed.
+- `git diff --check` — passed.
+- ESLint/lint — unavailable (no ESLint dependency, config, or script in the backend project); no packages were installed.
