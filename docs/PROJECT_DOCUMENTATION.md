@@ -2313,7 +2313,7 @@ Verified details are stored in the existing `transactions` collection using opti
 
 - No admin/manual-review endpoint exists yet to release or reject `HELD_FOR_REVIEW` (risk-level 1) transactions; those require an operational/manual process or a later feature.
 - Refund workflows/status transitions to `REFUNDED`, COD collection confirmation, and email/SMS notifications are not implemented.
-- Real sandbox/live SSLCommerz integration testing was not performed; all provider calls in tests are mocked.
+- At the Step 9A stage, real sandbox/live SSLCommerz integration testing had not yet been performed and all provider calls in automated tests were mocked. Controlled sandbox verification was completed afterward (see the final verification section). Live payment testing was not performed, and automated provider calls remain mocked.
 
 ---
 
@@ -2430,3 +2430,43 @@ Cleanup deletes only test-created transactions, orders, users, sessions, account
 - `npm run test:order-stock` — passed (`9/9`).
 - `npm run typecheck` and `npm run build` — passed.
 - `git diff --check` — passed.
+
+---
+
+## 25. Final SSLCommerz Sandbox Verification (Step 11A)
+
+### Summary
+
+A final read-only audit verified the completed SSLCommerz sandbox integration against existing order and transaction records, backend and frontend payment code, automated regression suites, TypeScript, and production builds. No source, test, environment, configuration, or database changes were required, and no new payment or callback was initiated.
+
+Controlled sandbox verification covered successful, failed, and cancelled payments. This is sandbox verification only; live payment testing was not performed.
+
+### Verified Sandbox Records
+
+| Outcome | Order | Order Status | Transaction Verification | Amount |
+|---|---|---|---|---|
+| Success | `GB-20261223-C0DC3C47` | `PAID` / `CONFIRMED` | `PAID`, `VERIFIED_SUCCESS`, gateway `VALID`, risk `0` | `113 BDT` |
+| Failure | `GB-20261223-4995C563` | `FAILED` / `CANCELLED` | `FAILED`, `VERIFIED_FAILURE`, gateway `FAILED`, risk `0` | `113 BDT` |
+| Cancellation | `GB-20261223-BFE1C86D` | `FAILED` / `CANCELLED` | `FAILED`, `VERIFIED_CANCELLATION`, gateway `CANCELLED`, risk `0` | `113 BDT` |
+
+Each order has exactly one matching transaction with matching order/customer references and verified amount `113 BDT`; there are no duplicate transactions or duplicate `orderId` + `paymentStatus` records. No existing record was replayed or modified during the audit.
+
+### Stock, Cart, and Duplicate-Callback Outcomes
+
+- **Stock:** `Organic Apple` stock was `689` after verification, compared with `694` in the pre-existing backup. The net `-5` reconciles exactly to `3` units reserved by paid orders and `2` units reserved by existing pending online orders; verified failed and cancelled orders restored their reserved units exactly once. No unexpected stock change occurred.
+- **Cart:** The existing cart remained unchanged by the audit with `1 × Organic Apple` preserved. Verified success clears only quantities belonging to the paid order, verified failure/cancellation preserves the cart, and risk-held payments leave cart and stock untouched.
+- **Duplicate and concurrent callbacks:** Regression coverage confirmed that repeated or concurrent success/fail/cancel/IPN callbacks are idempotent. Duplicate success does not repeat cart clearing or state mutations; duplicate failure/cancellation does not restore stock again or create duplicate transactions; and late callbacks cannot overwrite an already-paid or already-finalized state.
+
+### Automated Verification and Audit Outcome
+
+- **Backend regression:** `49/49` tests passed across the six requested suites:
+  - `npm run test:payment-callbacks` — `10/10`
+  - `npm run test:payments` — `9/9`
+  - `npm run test:checkout` — `6/6`
+  - `npm run test:customer-orders` — `7/7`
+  - `npm run test:order-stock` — `9/9`
+  - `npm run test:admin-transactions` — `8/8`
+- **Frontend payment tests:** `npm test` — `8/8` passed.
+- **TypeScript and production builds:** Both `greenbasket-server` and `greenbasket-client` passed `npx tsc --noEmit` and `npm run build`.
+- **Security and frontend audit:** All 16 backend security controls and the frontend payment-flow review passed. No credential exposure, authorization gap, amount/currency trust issue, unverified settlement, open redirect, sensitive response leakage, premature cart clearing, or duplicate-order retry issue was found.
+- **Repository hygiene:** `git diff --check` passed, `.env` files remained gitignored, no credential values appeared in tracked files, and no temporary test databases remained. Automated tests continued to mock all provider calls; no live SSLCommerz payment was tested.
