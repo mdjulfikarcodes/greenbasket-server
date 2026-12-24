@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 
+import { GeminiProvider } from "./gemini.js";
 import {
   parseSslCommerzIsLive,
   parseSslCommerzStoreId,
@@ -92,6 +93,10 @@ const sslCommerz = new SslCommerzProvider({
   isLive: sslCommerzIsLive,
   serverUrl,
 });
+const gemini = new GeminiProvider({
+  apiKey: readOptionalEnv("GEMINI_API_KEY"),
+  model: readOptionalEnv("GEMINI_MODEL"),
+});
 
 export const env = Object.freeze({
   port,
@@ -100,4 +105,5 @@ export const env = Object.freeze({
   authServerUrl,
   serverUrl,
   sslCommerz,
+  gemini,
 });

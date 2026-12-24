@@ -12,6 +12,7 @@
 | Server | Express.js 5 |
 | Language | TypeScript (`strict: true`, `NodeNext` modules) |
 | Database | MongoDB native driver (`mongodb`) |
+| AI SDK | Official Google Gen AI JavaScript/TypeScript SDK (`@google/genai`, server-side only; AI endpoints not enabled yet) |
 | Authentication | Server-side verification of Better Auth sessions hosted by `greenbasket-client` (no backend auth server) |
 | Configuration | `dotenv` |
 | CORS | `cors` |
@@ -35,6 +36,7 @@ greenbasket-server/
 │   ├── config/
 │   │   ├── db.ts                 # Reusable MongoDB connection
 │   │   ├── env.ts                # Loads and validates environment variables
+│   │   ├── gemini.ts             # Validated Gemini provider configuration
 │   │   └── sslcommerz.ts         # Validated SSLCommerz provider and endpoints
 │   ├── constants/
 │   │   ├── collections.ts        # Domain collection names
@@ -51,6 +53,7 @@ greenbasket-server/
 │   │   ├── product.controller.ts   # Product API handlers
 │   │   └── store.controller.ts     # Store Management API handlers
 │   ├── lib/
+│   │   ├── gemini-client.ts       # Lazy server-side Google Gen AI client
 │   │   ├── payment-settlement.ts # Payment verification settlement and idempotency
 │   │   ├── session-verifier.ts   # Trusted frontend-hosted session verification
 │   │   └── sslcommerz-client.ts  # SSLCommerz session/validation/status HTTP client
@@ -362,6 +365,8 @@ The backend reads its configuration from the existing `greenbasket-server/.env` 
 | `SSLCOMMERZ_STORE_ID` | Yes | SSLCommerz merchant/store ID. Server-side only; validated as 1-128 characters using letters, digits, dots, underscores, or hyphens. Errors never echo the value. |
 | `SSLCOMMERZ_STORE_PASS` | Yes | SSLCommerz store password. Server-side only; validated as 1-512 characters without control characters. Errors never echo the value. |
 | `SSLCOMMERZ_STORE_IS_LIVE` | No | Mode flag. Defaults to Sandbox when unset/blank or `false`; Live is enabled only when explicitly set to `true` (case-insensitive). Malformed input is rejected with a safe error that does not echo the value. |
+| `GEMINI_API_KEY` | No | Server-side Google Gemini API key reserved for the AI Grocery Shopping Assistant. Optional; unset/blank disables AI without affecting non-AI routes. Validated as 1-512 characters without whitespace or control characters; errors never echo the key. Never expose it to the frontend or commit it. |
+| `GEMINI_MODEL` | No | Gemini model identifier for server-side AI calls. Validated as 1-128 letters, digits, dots, underscores, or hyphens; defaults to `gemini-helium` when unset or blank. |
 
 Removed from the backend environment in Step 4 (names only, no longer read or required by `greenbasket-server`): `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `GOOGLE_CLIENT_ID`, and `GOOGLE_CLIENT_SECRET`; legacy `NODE_ENV` cookie-mode handling in `src/config/env.ts` was also removed. `greenbasket-client/.env` was not modified and the frontend remains responsible for its Better Auth secrets and OAuth variables.
 
@@ -2470,3 +2475,60 @@ Each order has exactly one matching transaction with matching order/customer ref
 - **TypeScript and production builds:** Both `greenbasket-server` and `greenbasket-client` passed `npx tsc --noEmit` and `npm run build`.
 - **Security and frontend audit:** All 16 backend security controls and the frontend payment-flow review passed. No credential exposure, authorization gap, amount/currency trust issue, unverified settlement, open redirect, sensitive response leakage, premature cart clearing, or duplicate-order retry issue was found.
 - **Repository hygiene:** `git diff --check` passed, `.env` files remained gitignored, no credential values appeared in tracked files, and no temporary test databases remained. Automated tests continued to mock all provider calls; no live SSLCommerz payment was tested.
+
+---
+
+## 26. Gemini AI Backend Configuration (Step 12A)
+
+### Summary
+
+This step adds secure server-side Google Gemini configuration and a reusable lazy client foundation for the mandatory AI Grocery Shopping Assistant. No AI route, chatbot UI, recommendation endpoint, frontend file, database record, `.env` file, or live/paid Gemini request was added. Existing non-AI routes remain unchanged and continue to work when `GEMINI_API_KEY` is missing.
+
+### SDK and Model
+
+- **SDK:** `@google/genai` `^3.12.0`, the current official Google Gen AI JavaScript/TypeScript SDK. It requires Node.js 22 or later; the project runtime (Node.js 26) satisfies this.
+- **Default model:** `gemini-helium`. This is the current official Gemini API quickstart model and a fast, high-volume model available on the free and paid API tiers.
+- **Model override:** Set `GEMINI_MODEL` in the backend environment to use another supported model identifier.
+- **Future integration:** Server-side AI features should use the reusable client with the SDK's recommended Interactions API (`ai.interactions.create(...)`). No Gemini API call is made by this configuration step.
+
+### Environment Setup
+
+Add the following placeholders to `greenbasket-server/.env` (the file is gitignored and must never be committed, logged, or shared with the frontend):
+
+```env
+GEMINI_API_KEY=<YOUR_GEMINI_API_KEY>
+GEMINI_MODEL=gemini-helium
+```
+
+1. Create a Gemini API key in Google AI Studio (`https://aistudio.google.com/apikey`).
+2. Replace `<YOUR_GEMINI_API_KEY>` in `greenbasket-server/.env` with the real server-side key. Never place it in frontend code, public `NEXT_PUBLIC_*` variables, documentation, logs, or version control.
+3. `GEMINI_MODEL` is optional. Leaving it unset or blank uses the default `gemini-helium`.
+4. Restart the backend after changing environment values.
+
+No actual key was read, requested, printed, or committed during this step, and no `.env` example file was created.
+
+### Configuration and Client Behavior
+
+- `src/config/gemini.ts` exports `DEFAULT_GEMINI_MODEL`, `GeminiConfigurationError`, `parseGeminiApiKey`, `parseGeminiModel`, and the immutable `GeminiProvider`.
+- `src/config/env.ts` reads optional `GEMINI_API_KEY` and `GEMINI_MODEL` values and exposes safe metadata as `env.gemini`.
+- The API key is stored in a private class field. `JSON.stringify(env.gemini)` and `toJSON()` expose only `{ "model": "...", "isConfigured": true|false }`; configuration errors never echo the key or other credential values.
+- `src/lib/gemini-client.ts` exports `isGeminiConfigured()`, `getGeminiModel()`, and `getGeminiClient()`. The SDK client is initialized lazily and makes no network request at import or construction time.
+- **Missing/blank key:** startup and all existing non-AI routes continue normally with `isConfigured: false` and the configured/default model. Calling `getGeminiClient()` throws a safe `GeminiConfigurationError` (`"Gemini AI is not configured. Set GEMINI_API_KEY on the server."`) before any provider request; future AI routes should map this configuration error to a safe error response (for example HTTP `503`) without exposing configuration details.
+- **Malformed key/model:** invalid values fail with a safe `GeminiConfigurationError` that names only the setting, never the value.
+
+### Files
+
+- Added: `src/config/gemini.ts` — validated Gemini configuration provider and safe error handling.
+- Added: `src/lib/gemini-client.ts` — lazy server-side `@google/genai` client and helpers.
+- Modified: `src/config/env.ts` — optional Gemini environment parsing exposed through `env.gemini`.
+- Modified: `package.json` and `package-lock.json` — added `@google/genai` `^3.12.0`.
+- Modified: `docs/PROJECT_DOCUMENTATION.md` — setup instructions, environment variable reference, and verification notes.
+
+### Verification
+
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+- Missing-key runtime check — `isConfigured: false`, default model `gemini-helium`, safe `GeminiConfigurationError` from `getGeminiClient()`, safe metadata serialization without key material.
+- Placeholder-key runtime check — client construction succeeded without any network call; serialized configuration still omitted key material.
+- `git diff --check` — passed.
+- No live or paid Gemini API call was made; `GEMINI_API_KEY` must be configured manually in `greenbasket-server/.env` before AI routes are added.
