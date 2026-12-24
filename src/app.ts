@@ -7,6 +7,7 @@ import express, {
 import { env } from "./config/env.js";
 import { adminStoreManagerRouter } from "./routes/admin-store-manager.routes.js";
 import { adminTransactionRouter } from "./routes/admin-transaction.routes.js";
+import { aiGroceryAssistantRouter } from "./routes/ai-grocery-assistant.routes.js";
 import { cartRouter } from "./routes/cart.routes.js";
 import { categoryRouter } from "./routes/category.routes.js";
 import { dashboardRouter } from "./routes/dashboard.routes.js";
@@ -47,6 +48,7 @@ app.use("/api", cartRouter);
 app.use("/api", orderRouter);
 app.use("/api", paymentRouter);
 app.use("/api", dashboardRouter);
+app.use("/api", aiGroceryAssistantRouter);
 
 const notFoundHandler: RequestHandler = (request, response) => {
   response.status(404).json({

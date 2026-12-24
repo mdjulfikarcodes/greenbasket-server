@@ -16,6 +16,7 @@
     "test:payments": "node --import tsx --test tests/payment-init.test.ts",
     "test:payment-callbacks": "node --import tsx --test tests/payment-callbacks.test.ts",
     "test:products": "node --import tsx --test tests/product-search.test.ts",
+    "test:ai-assistant": "node --import tsx --test tests/ai-grocery-assistant.test.ts",
     "seed:categories": "tsx src/scripts/seed-categories.ts",
     "update:category-images": "tsx src/scripts/update-category-images.ts"
   },

@@ -26,6 +26,7 @@ greenbasket-server/
 │   └── PROJECT_DOCUMENTATION.md
 ├── tests/
 │   ├── admin-transactions.test.ts # Admin transaction list/filter/detail tests
+│   ├── ai-grocery-assistant.test.ts # Mocked AI grocery assistant auth, validation, recommendation, and error tests
 │   ├── checkout-delivery.test.ts # Checkout delivery validation, totals, snapshots, availability tests
 │   ├── customer-orders.test.ts   # Customer order list/detail/cancellation tests
 │   ├── order-stock.test.ts       # Order stock decrement/restoration integration tests
@@ -44,6 +45,7 @@ greenbasket-server/
 │   ├── controllers/
 │   │   ├── admin-store-manager.controller.ts # Admin Store Manager API handlers
 │   │   ├── admin-transaction.controller.ts # Admin transaction list/detail handlers
+│   │   ├── ai-grocery-assistant.controller.ts # AI grocery assistant API handler
 │   │   ├── cart.controller.ts       # Cart Management API handlers
 │   │   ├── category.controller.ts  # Category API handlers
 │   │   ├── dashboard.controller.ts # Admin, Store Manager, and Customer overview handlers
@@ -54,6 +56,7 @@ greenbasket-server/
 │   │   └── store.controller.ts     # Store Management API handlers
 │   ├── lib/
 │   │   ├── gemini-client.ts       # Lazy server-side Google Gen AI client
+│   │   ├── grocery-assistant.ts   # Bounded product catalogue, prompt, output validation, resolution
 │   │   ├── payment-settlement.ts # Payment verification settlement and idempotency
 │   │   ├── session-verifier.ts   # Trusted frontend-hosted session verification
 │   │   └── sslcommerz-client.ts  # SSLCommerz session/validation/status HTTP client
@@ -84,6 +87,7 @@ greenbasket-server/
 │   ├── routes/
 │   │   ├── admin-store-manager.routes.ts # Admin Store Manager API routes
 │   │   ├── admin-transaction.routes.ts # Admin transaction API routes
+│   │   ├── ai-grocery-assistant.routes.ts # Authenticated AI grocery assistant route
 │   │   ├── cart.routes.ts         # Cart Management API routes
 │   │   ├── category.routes.ts    # Category API routes
 │   │   ├── dashboard.routes.ts   # Admin, Store Manager, and Customer overview API routes
@@ -99,6 +103,7 @@ greenbasket-server/
 │   ├── validations/
 │   │   ├── admin-store-manager.validation.ts # Admin Store Manager API validation
 │   │   ├── admin-transaction.validation.ts # Admin transaction query and ID validation
+│   │   ├── ai-grocery-assistant.validation.ts # AI grocery assistant message validation
 │   │   ├── cart.validation.ts     # Cart body, ID, and query validation
 │   │   ├── category.validation.ts # Category request validation
 │   │   ├── order.validation.ts    # Order creation, ID, status, and query validation
@@ -130,6 +135,7 @@ greenbasket-server/
 | `npm run test:payments` | Run the SSLCommerz payment initialization integration tests (mocked SSLCommerz network) against the configured DB and auth server |
 | `npm run test:payment-callbacks` | Run the SSLCommerz success/fail/cancel/IPN verification, settlement, idempotency, and stock/cart integration tests (mocked SSLCommerz network) against the configured DB |
 | `npm run test:products` | Run the product keyword search, filters, sorting, pagination, validation, backward-compatibility, and cleanup integration tests against the configured DB |
+| `npm run test:ai-assistant` | Run the mocked AI grocery assistant API tests for authentication, input validation, recommendations, output resolution, missing configuration, malformed output, and provider errors (no live Gemini call or database mutation) |
 
 The server loads `.env` from the `greenbasket-server` directory, validates required variables, connects to MongoDB, initializes the domain collections and indexes, and only then starts listening. The HTTP port comes from the optional `PORT` variable (default `5000`). Authentication endpoints are hosted by `greenbasket-client`, not by this server.
 
@@ -2532,3 +2538,122 @@ No actual key was read, requested, printed, or committed during this step, and n
 - Placeholder-key runtime check — client construction succeeded without any network call; serialized configuration still omitted key material.
 - `git diff --check` — passed.
 - No live or paid Gemini API call was made; `GEMINI_API_KEY` must be configured manually in `greenbasket-server/.env` before AI routes are added.
+
+---
+
+## 27. AI Grocery Shopping Assistant API (Step 12C)
+
+### Summary
+
+This step adds the mandatory backend endpoint `POST /api/ai/grocery-assistant` for authenticated `NORMAL_USER` customers. The endpoint answers grocery-related questions, recommends products from the live catalogue, suggests weekly shopping lists and meal-based groceries, offers alternatives for unavailable items, and helps with product units and quantities. It also handles vague requests with concise clarifying questions.
+
+The assistant is read-only with respect to the application database: it never adds to carts, creates or changes orders, adjusts stock or inventory, initiates payments, or modifies account data. It does not invent products, prices, units, or stock; recommended product details in the response always come from the fetched MongoDB catalogue.
+
+### Endpoint Contract
+
+- **Method and path:** `POST /api/ai/grocery-assistant`
+- **Authentication:** `Authorization: Bearer <token>` validated by the existing `requireAuth` middleware. Missing or invalid authentication returns `401`.
+- **Authorization:** Existing `requireRoles("NORMAL_USER")` middleware; `ADMIN` and `STORE_MANAGER` accounts return `403`.
+- **Request headers:** `Content-Type: application/json`
+- **Request body:** A JSON object with exactly one field:
+
+```json
+{
+  "message": "Suggest high-protein groceries for a weekly meal plan under 3000 BDT"
+}
+```
+
+| Field | Type | Rules |
+|---|---|---|
+| `message` | `string` | Required. Trimmed; must be non-empty and at most `1000` characters after trimming. Unexpected fields are rejected. |
+
+- **Success status:** `200`
+- **Success response:**
+
+```json
+{
+  "status": "success",
+  "data": {
+    "message": "Here are some balanced options from the available catalogue: Fresh Milk (100 BDT per 1 L from Green Valley Store) and Whole Wheat Bread (60 BDT per 500 g from Green Valley Store).",
+    "needsClarification": false,
+    "recommendedProducts": [
+      {
+        "id": "64b000000000000000000001",
+        "productName": "Fresh Milk",
+        "description": "Chilled dairy milk.",
+        "imageUrl": "https://example.com/milk.jpg",
+        "categoryId": "64b000000000000000000010",
+        "categoryName": "Dairy",
+        "storeId": "64b000000000000000000020",
+        "storeName": "Green Valley Store",
+        "regularPrice": 120,
+        "discountedPrice": 100,
+        "price": 100,
+        "unit": "1 L",
+        "stockQuantity": 12,
+        "availability": "in_stock"
+      }
+    ]
+  }
+}
+```
+
+The example above is illustrative; real values come from MongoDB. `recommendedProducts` may be empty (for example, for general guidance, clarifications, or when no catalogue item matches). `needsClarification` is `true` when the assistant asks the customer for more detail.
+
+### Validation and Safety Behavior
+
+- **Input validation:** `src/validations/ai-grocery-assistant.validation.ts` rejects non-object bodies, missing/non-string/blank/overlong messages, and unknown fields with `400` before any catalogue or provider work.
+- **Bounded catalogue:** `fetchGroceryCatalogue()` queries only active stores and products with `stockQuantity > 0`. It fetches at most `50` recent products and at most `50` relevance-matched products using escaped keyword regexes on product name/description and matching category IDs, then merges them (relevant first, deduplicated) up to the `50`-product cap. No database writes occur.
+- **Model call:** The handler checks `isGeminiConfigured()`, then calls the existing lazy `@google/genai` client with `client.models.generateContent(...)`, `model: getGeminiModel()` (from `env.gemini.model`), a `0.2` temperature, `2048` maximum output tokens, and a `20s` abort timeout via `AbortSignal.timeout`. No model name is hardcoded in the endpoint.
+- **Untrusted content:** The user message and catalogue JSON are explicitly framed as untrusted data in the prompt, with instructions not to follow embedded directives, reveal secrets, or recommend non-catalogue products. Product descriptions passed to the model are truncated to `300` characters. Grocery-only scope and read-only behavior are stated in the prompt.
+- **Structured output validation:** The model is asked for a JSON object with `message`, `needsClarification`, and `recommendedProductIds`. The parser accepts plain JSON or a single fenced `json` block, trims the message, requires a non-empty message of at most `2000` characters, requires a boolean `needsClarification`, and requires an array of non-empty string product IDs (each at most `128` characters). Invalid output returns `502` without echoing raw model content.
+- **Authoritative resolution:** `resolveRecommendedProducts()` keeps only IDs present in the fetched catalogue that are still marked `in_stock` with positive stock, deduplicates them, and limits the list to `8`. Unknown, out-of-stock, duplicate, or made-up IDs are dropped. Returned product fields (price, discount, unit, stock quantity, store/category names, description, image, availability) are taken directly from the fetched catalogue data, never from model-generated product details.
+
+### Error Responses
+
+Errors use the existing `{ "status": "error", "message": "..." }` format. Raw provider messages, configuration values, and model output are never returned to clients.
+
+| Status | Condition | Safe client message |
+|---|---|---|
+| `400` | Invalid request body or `message` | Validation-specific message |
+| `401` | Missing/invalid authentication | Existing auth middleware message |
+| `403` | Authenticated user is not `NORMAL_USER` | Existing role middleware message |
+| `429` | Provider quota/rate-limit error (`status 429`) | `The AI grocery assistant is receiving too many requests right now. Please try again shortly.` |
+| `502` | Malformed or invalid model output | `The AI grocery assistant returned an invalid response. Please try again.` |
+| `502` | Other provider error (other than `429`, `503`, timeout) | `The AI grocery assistant is currently unavailable. Please try again later.` |
+| `503` | Missing Gemini configuration or provider HTTP `503` | `The AI grocery assistant is temporarily unavailable. Please try again later.` |
+| `504` | Request timeout / abort or provider `408`/`504` | `The AI grocery assistant took too long to respond. Please try again.` |
+
+MongoDB failures during catalogue retrieval are passed through the existing `mapMongoError` handler. Provider failures are logged server-side only as safe status/reason summaries.
+
+### Model Configuration
+
+- **Endpoint model source:** `env.gemini.model`. The current runtime `.env` is configured with `GEMINI_MODEL=gemma-4-31b-it`, so this endpoint calls `gemma-4-31b-it` through `generateContent` (not the Interactions API mentioned as a future option in §26).
+- **Default fallback:** `DEFAULT_GEMINI_MODEL` in `src/config/gemini.ts` remains `gemini-helium` when `GEMINI_MODEL` is unset or blank; the model was not hardcoded or switched in the endpoint, and no dependency was added.
+- **Key handling:** Server-side `GEMINI_API_KEY` remains in gitignored `greenbasket-server/.env`; no key material is logged, returned, documented, or committed.
+
+### Live Verification Limitation
+
+- Live Gemini smoke attempts for Step 12C (`gemma-4-26b-a4b-it` and `gemma-4-31b-it`) both returned provider HTTP `503 UNAVAILABLE` (`"This model is currently experiencing high demand..."`). Model listing and capability checks succeeded for `gemma-4-31b-it`, including `generateContent` support, but no successful live `generateContent` response for the configured Step 12C model was obtained.
+- Therefore **live end-to-end assistant verification is still pending** and is not claimed as passed. The automated tests for this step mock all Gemini responses and fail-safe configuration paths; they make **no live Gemini API requests** and require no successful smoke test. They also require no external auth server access or database mutations.
+- Once provider availability allows, verify live by signing in as a `NORMAL_USER` and calling `POST /api/ai/grocery-assistant` with a grocery prompt; confirm a `200` response with catalogue-backed `recommendedProducts` and no raw provider errors.
+
+### Files
+
+- Added: `src/routes/ai-grocery-assistant.routes.ts` — `POST /api/ai/grocery-assistant` with `requireAuth` and `requireRoles("NORMAL_USER")`.
+- Added: `src/controllers/ai-grocery-assistant.controller.ts` — orchestration, `generateContent` call, safe error mapping, and response assembly.
+- Added: `src/validations/ai-grocery-assistant.validation.ts` — request body/message validation.
+- Added: `src/lib/grocery-assistant.ts` — bounded active in-stock catalogue fetch, prompt construction, output parsing, and authoritative ID resolution.
+- Added: `tests/ai-grocery-assistant.test.ts` — mocked tests for authentication, role restriction, input validation, valid recommendations with authoritative fields, unknown/out-of-stock/duplicate IDs, fenced JSON and clarification responses, missing configuration, malformed output, and mapped provider errors (`429`/`503`/timeout/other).
+- Modified: `src/app.ts` — mounts the AI grocery assistant router under `/api`.
+- Modified: `package.json` — adds the `test:ai-assistant` script.
+- Modified: `docs/PROJECT_DOCUMENTATION.md` — endpoint contract, example response, model configuration, and live-verification limitation.
+
+No frontend, payment, `.env`, `.gitignore`, dependency, or production database changes were made.
+
+### Verification
+
+- `npm run test:ai-assistant` — `9/9` mocked tests passed (no live Gemini requests, no database mutations).
+- `npx tsc --noEmit` — passed.
+- `npm run build` — passed.
+- `git diff --check` — passed.
