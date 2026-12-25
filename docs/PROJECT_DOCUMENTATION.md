@@ -2638,6 +2638,13 @@ MongoDB failures during catalogue retrieval are passed through the existing `map
 - Therefore **live end-to-end assistant verification is still pending** and is not claimed as passed. The automated tests for this step mock all Gemini responses and fail-safe configuration paths; they make **no live Gemini API requests** and require no successful smoke test. They also require no external auth server access or database mutations.
 - Once provider availability allows, verify live by signing in as a `NORMAL_USER` and calling `POST /api/ai/grocery-assistant` with a grocery prompt; confirm a `200` response with catalogue-backed `recommendedProducts` and no raw provider errors.
 
+### Step 12E Live Verification Attempt (2026-12-25)
+
+- **Configuration check:** The backend environment loader reads `.env` through `dotenv`; `GEMINI_API_KEY` was present (value not printed), `env.gemini.isConfigured` and `isGeminiConfigured()` were `true`, and the configured model resolves through `env.gemini.model` / `getGeminiModel()`. `.env` had drifted to `GEMINI_MODEL=gemma-4-26b-a4b-it`; with user approval, only that gitignored line was restored to `GEMINI_MODEL=gemma-4-31b-it` before verification. No API key was read, logged, exposed, or committed, and no fallback model was added.
+- **Live model result — blocked:** One minimal live `generateContent` request was made through the existing SDK client with the configured model `gemma-4-31b-it` (`"Reply with the single word OK."`, temperature `0`, `maxOutputTokens: 16`, `25s` timeout). It failed after `877 ms` with provider HTTP `503` / `UNAVAILABLE`: `"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later."` No retry was made. The cause is transient provider unavailability, not missing configuration, timeout, provider quota (`429`), model access, or response parsing.
+- **Live endpoint result — not executed:** Because the prerequisite `generateContent` request failed with `503`, the authenticated `POST /api/ai/grocery-assistant` request was not sent (sending it would trigger another provider request and act as a retry). Live end-to-end verification remains **blocked/pending** and is not claimed as passed.
+- **Backend and tests:** No confirmed backend code or integration bug was found, so no source or test code changed in Step 12E. The mocked `npm run test:ai-assistant` suite still passes `9/9` without live Gemini requests or database mutations; these mocked results are separate from the failed live check. `npm run build` and `git diff --check` passed.
+
 ### Files
 
 - Added: `src/routes/ai-grocery-assistant.routes.ts` — `POST /api/ai/grocery-assistant` with `requireAuth` and `requireRoles("NORMAL_USER")`.
