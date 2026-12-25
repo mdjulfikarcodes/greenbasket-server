@@ -2697,3 +2697,54 @@ No frontend, payment, `.env`, `.gitignore`, dependency, or production database c
 - `npx tsc --noEmit` — passed.
 - `npm run build` — passed.
 - `git diff --check` — passed.
+
+## 28. Vercel TS2688 Build Fix (Step 13A)
+
+### Summary
+
+- Vercel builds were failing with `Error: [NODE_TYPESCRIPT_ERROR] error TS2688: Cannot find type definition file for 'node'. Entry point of type library 'node' specified in compilerOptions.`
+- Confirmed cause: Vercel's Node/Express builder transpiles the entrypoint with a temporary `tsconfig.json` in the system temp directory that sets `extends` to the project `tsconfig.json`, overrides `files`, and sets `include: []`. Because the project tsconfig had no explicit `typeRoots`, TypeScript resolved the default `@types` lookup relative to the temporary config's directory instead of the project root, so `types: ["node"]` could not find `node_modules/@types/node`. This was reproduced locally with the same temporary-config shape (failed with TS2688 before the fix, passed after).
+- The failure was not caused by omitted devDependencies or a missing `@types/node` install. The Vercel build logs show `added 147 packages` (same as a clean local `npm ci`) and `Using TypeScript 7.1.2 (local user-provided)`; the deployed `package.json`/`package-lock.json` already listed `@types/node` and the local uncommitted move of `@types/node` from `devDependencies` to `dependencies` was not required for the build fix.
+- Official Vercel/TypeScript behavior used: relative `typeRoots` entries are resolved relative to the config file that declares them, so `"typeRoots": ["./node_modules/@types"]` in `tsconfig.json` continues to resolve to the project's `node_modules/@types` when the config is extended from the temporary file.
+
+### Fix
+
+- `tsconfig.json`: added `"typeRoots": ["./node_modules/@types"]` under `compilerOptions`. Kept `"types": ["node"]`, `strict: true`, and the existing TypeScript checking; did not add or rely on `skipLibCheck` as a workaround (the pre-existing `skipLibCheck: true` setting was left unchanged). Build dependencies remain installed during builds.
+- `.vercelignore`: added to keep local secrets and generated/untracked artifacts out of CLI deployment uploads (`.env`, `.env.*`, `.vercel`, `dist`, `node_modules`, `config.json`, `coverage`). Earlier Vercel CLI deployments built from a dirty tree had uploaded `.env`, `dist/`, `config.json`, and other generated/local files; those should not be included in future deployments. If any previously uploaded secret is considered exposed, rotate it in the respective provider; no secret values are recorded here.
+- No application source, payment logic, frontend, `.env`, AI model settings, or unrelated uncommitted files (`package.json`, `package-lock.json`, `src/app.ts`, untracked `config.json`) were changed or staged.
+
+### Vercel Settings Observed and Required Dashboard Configuration
+
+Project settings observed with Vercel CLI:
+
+- Root Directory: `.`
+- Node.js Version: `26.x`
+- Framework Preset: `Express`
+- Build Command: `None` (automatic `npm run build` -> `tsc`)
+- Output Directory: `None`
+- Install Command: automatic (`npm install`); build logs confirmed all 147 packages, including `@types/node` and `typescript@7.1.2`, were installed
+
+Required dashboard environment variables (Project Settings -> Environment Variables, for Preview and Production as needed; do not commit values):
+
+- Required to start the server: `CLIENT_URL`, `MONGODB_URI` (`mongodb://` or `mongodb+srv://`).
+- `AUTH_SERVER_URL` defaults to `CLIENT_URL`; set it when the auth server is on a different origin.
+- `SERVER_URL` defaults to `http://localhost:$PORT`; set the public HTTPS backend URL in deployment (required to use HTTPS when `SSLCOMMERZ_STORE_IS_LIVE=true`).
+- `PORT` is optional (default `5000`).
+- `GEMINI_API_KEY` is optional for non-AI routes; to enable the AI assistant set `GEMINI_API_KEY` and `GEMINI_MODEL=gemma-4-26b-a4b-it` (otherwise the model default differs).
+- SSLCommerz: `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASS`, `SSLCOMMERZ_STORE_IS_LIVE` when payment routes are used.
+- No Vercel install/build command override is needed; the default install includes build dependencies and the default build command runs `npm run build`.
+
+### Verification
+
+- Clean isolated install/build (copied only project source/config, no `.env`, no `node_modules`): `npm ci` installed 147 packages; `npm run build` passed; simulated Vercel temporary-tsconfig compile passed after the fix.
+- Local `npm run build` passed after the fix.
+- Preview deployment via Vercel CLI succeeded: deployment `dpl_AfaTA924AjSKvyNKvbr6TVXjfHQY`, URL `https://greenbasket-project-server-bygawnkrf-md-julfikar-ali.vercel.app`, state `READY`, 80 uploaded files, build log showed 147 packages installed and `npm run build` completed without TS2688.
+- Preview uploaded-file listing confirmed `.env`, `dist`, `config.json`, `node_modules`, and `.vercel` were excluded by `.vercelignore`.
+- Runtime check `GET /api/health` on the preview returned `FUNCTION_INVOCATION_FAILED`; runtime logs showed `Error: Missing required environment variable: CLIENT_URL` because preview environment variables are not configured in the Vercel project. Build verification passed; full runtime/AI verification remains pending until the dashboard environment variables above are set.
+- `git diff --check` passed (line-ending warnings only).
+
+### Files
+
+- Modified: `tsconfig.json` - explicit `typeRoots` for Vercel's extended temporary tsconfig.
+- Added: `.vercelignore` - exclude local secrets and generated artifacts from Vercel CLI uploads.
+- Modified: `docs/PROJECT_DOCUMENTATION.md` - this section.
