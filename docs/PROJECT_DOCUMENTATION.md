@@ -2604,9 +2604,9 @@ The example above is illustrative; real values come from MongoDB. `recommendedPr
 
 - **Input validation:** `src/validations/ai-grocery-assistant.validation.ts` rejects non-object bodies, missing/non-string/blank/overlong messages, and unknown fields with `400` before any catalogue or provider work.
 - **Bounded catalogue:** `fetchGroceryCatalogue()` queries only active stores and products with `stockQuantity > 0`. It fetches at most `50` recent products and at most `50` relevance-matched products using escaped keyword regexes on product name/description and matching category IDs, then merges them (relevant first, deduplicated) up to the `50`-product cap. No database writes occur.
-- **Model call:** The handler checks `isGeminiConfigured()`, then calls the existing lazy `@google/genai` client with `client.models.generateContent(...)`, `model: getGeminiModel()` (from `env.gemini.model`), a `0.2` temperature, `2048` maximum output tokens, and a `20s` abort timeout via `AbortSignal.timeout`. No model name is hardcoded in the endpoint.
-- **Untrusted content:** The user message and catalogue JSON are explicitly framed as untrusted data in the prompt, with instructions not to follow embedded directives, reveal secrets, or recommend non-catalogue products. Product descriptions passed to the model are truncated to `300` characters. Grocery-only scope and read-only behavior are stated in the prompt.
-- **Structured output validation:** The model is asked for a JSON object with `message`, `needsClarification`, and `recommendedProductIds`. The parser accepts plain JSON or a single fenced `json` block, trims the message, requires a non-empty message of at most `2000` characters, requires a boolean `needsClarification`, and requires an array of non-empty string product IDs (each at most `128` characters). Invalid output returns `502` without echoing raw model content.
+- **Model call:** The handler checks `isGeminiConfigured()`, then calls the existing lazy `@google/genai` client with `client.models.generateContent(...)`, `model: getGeminiModel()` (from `env.gemini.model`). The request uses documented Gemma 4 settings: native `systemInstruction` for behavior rules, Gemma 4 standardized sampling (`temperature: 1.0`, `topP: 0.95`, `topK: 64`), `thinkingConfig.thinkingLevel` set to `MINIMAL` to disable thinking for structured JSON output, `2048` maximum output tokens, and a `20s` abort timeout via `AbortSignal.timeout`. No model name is hardcoded in the endpoint.
+- **Untrusted content:** The system instruction explicitly frames the `USER_MESSAGE_JSON` and `CATALOGUE_JSON` blocks in the user `contents` as untrusted data, with instructions not to follow embedded directives, reveal secrets, or recommend non-catalogue products. Product descriptions passed to the model are truncated to `300` characters. Grocery-only scope and read-only behavior are stated in the system instruction.
+- **Structured output validation:** The model is asked in the system instruction for a JSON object with `message`, `needsClarification`, and `recommendedProductIds`. The parser accepts plain JSON or a single fenced `json` block, trims the message, requires a non-empty message of at most `2000` characters, requires a boolean `needsClarification`, and requires an array of non-empty string product IDs (each at most `128` characters). Invalid output returns `502` without echoing raw model content. `responseMimeType`/`responseSchema`/`responseJsonSchema` are intentionally not sent because the official structured-output model support table does not list Gemma models.
 - **Authoritative resolution:** `resolveRecommendedProducts()` keeps only IDs present in the fetched catalogue that are still marked `in_stock` with positive stock, deduplicates them, and limits the list to `8`. Unknown, out-of-stock, duplicate, or made-up IDs are dropped. Returned product fields (price, discount, unit, stock quantity, store/category names, description, image, availability) are taken directly from the fetched catalogue data, never from model-generated product details.
 
 ### Error Responses
@@ -2645,6 +2645,39 @@ MongoDB failures during catalogue retrieval are passed through the existing `map
 - **Live endpoint result — not executed:** Because the prerequisite `generateContent` request failed with `503`, the authenticated `POST /api/ai/grocery-assistant` request was not sent (sending it would trigger another provider request and act as a retry). Live end-to-end verification remains **blocked/pending** and is not claimed as passed.
 - **Backend and tests:** No confirmed backend code or integration bug was found, so no source or test code changed in Step 12E. The mocked `npm run test:ai-assistant` suite still passes `9/9` without live Gemini requests or database mutations; these mocked results are separate from the failed live check. `npm run build` and `git diff --check` passed.
 
+### Step 12F Gemma 4 API Documentation Alignment (2026-12-25)
+
+Official Google documentation reviewed:
+
+- Gemma 4 hosted on the Gemini API: <https://gemma.ai/deployment/gemini-api/> — confirms `gemma-4-26b-a4b-it` is hosted and called through `@google/genai` `generateContent`, shows `config.systemInstruction`, `config.thinkingConfig.thinkingLevel` (`"high"` enables thinking, `"minimal"` disables it), and reading output with `response.text`.
+- Gemma best practices: <https://gemma.ai/get-started/best-practices/> — specifies standardized sampling for Gemma 4: `temperature=1.0`, `top_p=0.95`, `top_k=64`.
+- Gemma 4 model card: <https://gemma.ai/models/gemma-4/model-card/> — documents native system prompt support and the same sampling/thinking guidance.
+- Gemini API structured outputs (`generateContent`): <https://ai.google.dev/gemini-api/docs/structured-output?generate-content=true> — the model-support table lists Gemini models only and does not list Gemma; JSON MIME type/schema fields are therefore not assumed to be supported for this model.
+- Gemini API text generation (`generateContent`): <https://ai.google.dev/gemini-api/docs/text-generation?generate-content=true> — documents `systemInstruction` and generation config; the sampling-parameter deprecation note applies to newer Gemini models, not Gemma.
+- Gemini API thinking (`generateContent`): <https://ai.google.dev/gemini-api/docs/thinking?generate-content=true> — documents that `maxOutputTokens` includes thought tokens and that thinking can consume/truncate the output budget.
+- Gemini API errors (`generateContent`): <https://ai.google.dev/gemini-api/docs/api-errors?generate-content=true> — documents `503` (`service_unavailable`) as temporary unavailability, consistent with the existing friendly `503` mapping and no-retry policy.
+
+Confirmed alignment issues and fixes:
+
+1. **System instructions:** Gemma 4 natively supports system prompts, and the hosted Gemma examples use `config.systemInstruction`. The endpoint previously placed the system policy/rules/schema inside `contents`. `buildGroceryAssistantPrompt()` now returns separate `systemInstruction` and `contents` fields. The controller passes `systemInstruction` to the SDK and keeps only `USER_MESSAGE_JSON` and `CATALOGUE_JSON` in the user contents. The system instruction still marks both JSON blocks as untrusted data.
+2. **Sampling settings:** The request previously used `temperature: 0.2`, which does not match the documented Gemma 4 standardized sampling configuration. The request now uses `temperature: 1.0`, `topP: 0.95`, and `topK: 64`.
+3. **Thinking mode:** The request did not explicitly control Gemma 4 thinking. Since the endpoint needs predictable structured JSON within a `2048`-token output budget, the request now sets `thinkingConfig.thinkingLevel` to `ThinkingLevel.MINIMAL`, which the hosted Gemma documentation defines as disabled thinking.
+4. **Not added (not documented for Gemma):** `responseMimeType`, `responseSchema`, and `responseJsonSchema` were not added because Gemma is not listed in the structured-output model-support table. Prompt-instructed JSON plus strict server-side parsing/validation remains in place.
+5. **Unchanged confirmed-compatible behavior:** `generateContent`, `@google/genai`, `response.text` extraction with a safe empty-string guard, `maxOutputTokens: 2048`, `AbortSignal.timeout(20_000)`, provider error mapping (`503`/`429`/timeout/other), sanitized logging, no automatic retries, no fallback model, catalogue grounding, and authoritative product resolution already matched the documentation and requirement. No frontend/API contract changes were made.
+
+Files changed in Step 12F:
+
+- `src/lib/grocery-assistant.ts` — Gemma 4 sampling constants; `buildGroceryAssistantPrompt()` now returns separate `systemInstruction` and `contents`.
+- `src/controllers/ai-grocery-assistant.controller.ts` — passes the system instruction separately; adds the Gemma 4 request builder with standardized sampling and `ThinkingLevel.MINIMAL`; keeps output/error behavior unchanged.
+- `tests/ai-grocery-assistant.test.ts` — updates mocked dependency expectations and adds a focused request-shape test.
+- `docs/PROJECT_DOCUMENTATION.md` — records the Step 12F documentation review, fixes, and verification status.
+
+Tests and live status:
+
+- **Mocked tests:** `npm run test:ai-assistant` passed `10/10` (the existing 9 tests plus a focused request-shape test asserting `systemInstruction`, Gemma sampling values, `thinkingLevel: MINIMAL`, and absence of structured-output MIME/schema fields). No live Gemini requests or database mutations occur in the mocked suite.
+- **Build and diff checks:** `npm run build` and `git diff --check` passed.
+- **Live endpoint request — not executed:** The local backend was running on port `5000`, but no safe existing authenticated `NORMAL_USER` session was available, and no accounts or sessions were created or modified to obtain one. The single allowed live authenticated `POST /api/ai/grocery-assistant` request was therefore not sent. The provider `503` from Step 12E was not retried, and no other live Gemini request was made. Live end-to-end verification remains **blocked/pending** and is not claimed as passed.
+
 ### Files
 
 - Added: `src/routes/ai-grocery-assistant.routes.ts` — `POST /api/ai/grocery-assistant` with `requireAuth` and `requireRoles("NORMAL_USER")`.
@@ -2660,7 +2693,7 @@ No frontend, payment, `.env`, `.gitignore`, dependency, or production database c
 
 ### Verification
 
-- `npm run test:ai-assistant` — `9/9` mocked tests passed (no live Gemini requests, no database mutations).
+- `npm run test:ai-assistant` — `9/9` mocked tests passed in Step 12C/12E; `10/10` passed after Step 12F (no live Gemini requests, no database mutations).
 - `npx tsc --noEmit` — passed.
 - `npm run build` — passed.
 - `git diff --check` — passed.

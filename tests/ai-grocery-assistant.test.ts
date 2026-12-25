@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 
+import { ThinkingLevel } from "@google/genai";
 import express, {
   type Express,
   type NextFunction,
@@ -12,11 +13,17 @@ import express, {
 
 import { app } from "../src/app.js";
 import {
+  buildGroceryAssistantGenerateContentRequest,
   createGroceryAssistantHandler,
   type GroceryAssistantDependencies,
 } from "../src/controllers/ai-grocery-assistant.controller.js";
 import { GeminiConfigurationError } from "../src/config/gemini.js";
 import {
+  AI_ASSISTANT_MAX_OUTPUT_TOKENS,
+  AI_ASSISTANT_TEMPERATURE,
+  AI_ASSISTANT_TOP_K,
+  AI_ASSISTANT_TOP_P,
+  buildGroceryAssistantPrompt,
   type GroceryCatalogue,
 } from "../src/lib/grocery-assistant.js";
 import { requireRoles } from "../src/middlewares/auth.middleware.js";
@@ -110,7 +117,8 @@ interface MockDependencyOptions {
   catalogue?: GroceryCatalogue;
   generateContent?: (request: {
     model: string;
-    prompt: string;
+    systemInstruction: string;
+    contents: string;
   }) => Promise<string>;
 }
 
@@ -217,7 +225,11 @@ function createTestApp(
 function createMockDependencies(options: MockDependencyOptions = {}) {
   const calls: {
     fetchCatalogue: string[];
-    generateContent: Array<{ model: string; prompt: string }>;
+    generateContent: Array<{
+      model: string;
+      systemInstruction: string;
+      contents: string;
+    }>;
   } = {
     fetchCatalogue: [],
     generateContent: [],
@@ -395,9 +407,59 @@ test("returns validated recommendations with authoritative catalogue details", a
   const generateCall = calls.generateContent[0];
   assert.ok(generateCall);
   assert.equal(generateCall.model, TEST_MODEL);
-  assert.ok(generateCall.prompt.includes(JSON.stringify(VALID_MESSAGE)));
-  assert.ok(generateCall.prompt.includes(MILK_ID));
-  assert.ok(generateCall.prompt.includes("untrusted data"));
+  assert.ok(
+    generateCall.systemInstruction.includes("untrusted data"),
+    "system instruction should mark user and catalogue data as untrusted",
+  );
+  assert.ok(
+    generateCall.systemInstruction.includes(
+      '{"message":"concise helpful reply as plain text"',
+    ),
+    "system instruction should describe the required JSON object",
+  );
+  assert.equal(
+    generateCall.systemInstruction.includes(VALID_MESSAGE),
+    false,
+    "user message should stay in the user contents, not the system instruction",
+  );
+  assert.ok(generateCall.contents.includes(JSON.stringify(VALID_MESSAGE)));
+  assert.ok(generateCall.contents.includes(MILK_ID));
+  assert.equal(
+    generateCall.contents.includes("untrusted data"),
+    false,
+    "policy instructions should stay in the system instruction",
+  );
+});
+
+test("builds the documented Gemma 4 generateContent request shape", () => {
+  const controller = new AbortController();
+  const prompt = buildGroceryAssistantPrompt(VALID_MESSAGE, sampleCatalogue);
+  const request = buildGroceryAssistantGenerateContentRequest(
+    "gemma-4-26b-a4b-it",
+    prompt.systemInstruction,
+    prompt.contents,
+    controller.signal,
+  );
+
+  assert.equal(request.model, "gemma-4-26b-a4b-it");
+  assert.equal(request.contents, prompt.contents);
+  assert.ok(request.config);
+  assert.equal(request.config.systemInstruction, prompt.systemInstruction);
+  assert.equal(request.config.temperature, AI_ASSISTANT_TEMPERATURE);
+  assert.equal(request.config.temperature, 1.0);
+  assert.equal(request.config.topP, AI_ASSISTANT_TOP_P);
+  assert.equal(request.config.topP, 0.95);
+  assert.equal(request.config.topK, AI_ASSISTANT_TOP_K);
+  assert.equal(request.config.topK, 64);
+  assert.equal(
+    request.config.maxOutputTokens,
+    AI_ASSISTANT_MAX_OUTPUT_TOKENS,
+  );
+  assert.equal(request.config.thinkingConfig?.thinkingLevel, ThinkingLevel.MINIMAL);
+  assert.equal(request.config.abortSignal, controller.signal);
+  assert.equal("responseMimeType" in request.config, false);
+  assert.equal("responseSchema" in request.config, false);
+  assert.equal("responseJsonSchema" in request.config, false);
 });
 
 test("drops unknown and out-of-stock IDs and can return an empty recommendation list", async () => {

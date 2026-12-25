@@ -1,3 +1,7 @@
+import {
+  ThinkingLevel,
+  type GenerateContentParameters,
+} from "@google/genai";
 import type { RequestHandler, Response } from "express";
 
 import { GeminiConfigurationError } from "../config/gemini.js";
@@ -9,6 +13,9 @@ import {
 import {
   AI_ASSISTANT_MAX_OUTPUT_TOKENS,
   AI_ASSISTANT_REQUEST_TIMEOUT_MS,
+  AI_ASSISTANT_TEMPERATURE,
+  AI_ASSISTANT_TOP_K,
+  AI_ASSISTANT_TOP_P,
   GroceryAssistantOutputError,
   buildGroceryAssistantPrompt,
   fetchGroceryCatalogue,
@@ -36,7 +43,8 @@ export interface GroceryAssistantDependencies {
   fetchCatalogue: (message: string) => Promise<GroceryCatalogue>;
   generateContent: (request: {
     model: string;
-    prompt: string;
+    systemInstruction: string;
+    contents: string;
   }) => Promise<string>;
 }
 
@@ -140,21 +148,52 @@ function sendSafeError(response: Response, error: SafeAssistantError): void {
   });
 }
 
+/**
+ * Builds the Gemma 4 request using only features documented for
+ * gemma-4-26b-a4b-it on the Gemini Developer API:
+ * - native system instructions via `systemInstruction`
+ * - Gemma 4 standardized sampling values
+ * - `thinkingLevel: MINIMAL` to disable thinking for structured JSON output
+ * Structured-output MIME/schema fields are intentionally omitted because the
+ * official structured-output model support table does not list Gemma models.
+ */
+export function buildGroceryAssistantGenerateContentRequest(
+  model: string,
+  systemInstruction: string,
+  contents: string,
+  abortSignal: AbortSignal,
+): GenerateContentParameters {
+  return {
+    model,
+    contents,
+    config: {
+      systemInstruction,
+      temperature: AI_ASSISTANT_TEMPERATURE,
+      topP: AI_ASSISTANT_TOP_P,
+      topK: AI_ASSISTANT_TOP_K,
+      maxOutputTokens: AI_ASSISTANT_MAX_OUTPUT_TOKENS,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+      abortSignal,
+    },
+  };
+}
+
 const defaultDependencies: GroceryAssistantDependencies = {
   isConfigured: isGeminiConfigured,
   getModel: getGeminiModel,
   fetchCatalogue: fetchGroceryCatalogue,
-  async generateContent({ model, prompt }) {
+  async generateContent({ model, systemInstruction, contents }) {
     const client = getGeminiClient();
-    const response = await client.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        temperature: 0.2,
-        maxOutputTokens: AI_ASSISTANT_MAX_OUTPUT_TOKENS,
-        abortSignal: AbortSignal.timeout(AI_ASSISTANT_REQUEST_TIMEOUT_MS),
-      },
-    });
+    const response = await client.models.generateContent(
+      buildGroceryAssistantGenerateContentRequest(
+        model,
+        systemInstruction,
+        contents,
+        AbortSignal.timeout(AI_ASSISTANT_REQUEST_TIMEOUT_MS),
+      ),
+    );
 
     return typeof response.text === "string" ? response.text : "";
   },
@@ -194,9 +233,11 @@ export function createGroceryAssistantHandler(
 
     try {
       const model = dependencies.getModel();
+      const prompt = buildGroceryAssistantPrompt(input.message, catalogue);
       rawOutput = await dependencies.generateContent({
         model,
-        prompt: buildGroceryAssistantPrompt(input.message, catalogue),
+        systemInstruction: prompt.systemInstruction,
+        contents: prompt.contents,
       });
     } catch (error) {
       sendSafeError(response, mapAssistantProviderError(error));
