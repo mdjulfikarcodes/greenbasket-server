@@ -264,7 +264,7 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
       assert.deepEqual(defaultListing.body.pagination, {
         total: 7,
         page: 1,
-        limit: 10,
+        limit: 12,
         totalPages: 1,
       });
       assert.deepEqual(productNames(defaultListing), [
@@ -299,6 +299,17 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
         false,
       );
       assert.equal(publicDefault.body.data.length, publicDefault.body.pagination.total);
+      assert.equal(publicDefault.body.pagination.limit, 100);
+
+      const customLimit = await apiRequest("GET", `${storePath}&limit=5`);
+      assert.equal(customLimit.status, 200, customLimit.text);
+      assert.deepEqual(customLimit.body.pagination, {
+        total: 8,
+        page: 1,
+        limit: 5,
+        totalPages: 2,
+      });
+      assert.equal(customLimit.body.data.length, 5);
     });
 
     await t.test("searches keywords by product name only and case-insensitively", async () => {
@@ -307,7 +318,7 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
       assert.deepEqual(search.body.pagination, {
         total: 3,
         page: 1,
-        limit: 10,
+        limit: 12,
         totalPages: 1,
       });
       assert.deepEqual(productNames(search), [
@@ -341,7 +352,7 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
       assert.deepEqual(range.body.pagination, {
         total: 4,
         page: 1,
-        limit: 10,
+        limit: 12,
         totalPages: 1,
       });
       assert.deepEqual(productNames(range), [
@@ -477,7 +488,7 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
       assert.deepEqual(combined.body.pagination, {
         total: 2,
         page: 1,
-        limit: 10,
+        limit: 12,
         totalPages: 1,
       });
       assert.deepEqual(productNames(combined), [
@@ -598,7 +609,7 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
       assert.deepEqual(noneSearch.body.pagination, {
         total: 0,
         page: 1,
-        limit: 10,
+        limit: 12,
         totalPages: 0,
       });
       assert.deepEqual(noneSearch.body.data, []);
@@ -623,7 +634,7 @@ test("product search, filtering, sorting, and pagination APIs", async (t) => {
       assert.deepEqual(inactiveStore.body.pagination, {
         total: 0,
         page: 1,
-        limit: 10,
+        limit: 12,
         totalPages: 0,
       });
       assert.deepEqual(inactiveStore.body.data, []);

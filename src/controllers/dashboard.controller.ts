@@ -1,5 +1,5 @@
 import type { RequestHandler, Response } from "express";
-import { ObjectId } from "mongodb";
+import { ObjectId, type Filter } from "mongodb";
 
 import { getDb } from "../config/db.js";
 import type { OrderStatus } from "../constants/domain.js";
@@ -9,6 +9,7 @@ import {
   getStoresCollection,
   getTransactionsCollection,
 } from "../models/index.js";
+import type { Order } from "../types/order.types.js";
 import type { StoreDocument } from "../types/store.types.js";
 import { HttpError, mapMongoError } from "../utils/http-error.js";
 import { assertNoQueryParameters } from "../validations/cart.validation.js";
@@ -17,6 +18,7 @@ const AUTH_USER_COLLECTION = "user";
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 const LOW_STOCK_THRESHOLD = 10;
 const RECENT_ORDERS_LIMIT = 5;
+const TREND_DAYS = 7;
 
 interface ProductOverviewStats {
   totalProducts: number;
@@ -57,6 +59,39 @@ interface RecentCustomerOrder {
   status: OrderStatus;
   total: number;
   createdAt: Date;
+}
+
+interface DashboardChartPoint {
+  label: string;
+  value: number;
+}
+
+interface DashboardChartPanel {
+  title: string;
+  description: string;
+  data: DashboardChartPoint[];
+}
+
+interface TrendWindow {
+  start: Date;
+  endExclusive: Date;
+  dayKeys: string[];
+}
+
+interface OrderTrendValues {
+  orders: number;
+  sales: number;
+}
+
+interface OrderTrendBucket {
+  _id: string;
+  orders: number;
+  sales: number;
+}
+
+interface TransactionSalesBucket {
+  _id: string;
+  sales: number;
 }
 
 interface AuthUserDocument {
@@ -143,6 +178,173 @@ function toFiniteNumber(value: unknown): number {
 
 function roundCurrency(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+const TREND_DAY_LABEL_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+
+function startOfUtcDay(date: Date): Date {
+  return new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
+  );
+}
+
+function createTrendWindow(now: Date = new Date()): TrendWindow {
+  const endExclusive = startOfUtcDay(now);
+  endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+
+  const start = new Date(endExclusive);
+  start.setUTCDate(start.getUTCDate() - TREND_DAYS);
+
+  const dayKeys: string[] = [];
+  for (let offset = 0; offset < TREND_DAYS; offset += 1) {
+    const day = new Date(start);
+    day.setUTCDate(day.getUTCDate() + offset);
+    dayKeys.push(day.toISOString().slice(0, 10));
+  }
+
+  return { start, endExclusive, dayKeys };
+}
+
+function getTrendDayLabel(dayKey: string): string {
+  return TREND_DAY_LABEL_FORMATTER.format(
+    new Date(`${dayKey}T00:00:00.000Z`),
+  );
+}
+
+function createOrderTrendSeries(
+  dayKeys: readonly string[],
+  buckets: ReadonlyMap<string, OrderTrendValues>,
+): DashboardChartPoint[] {
+  return dayKeys.map((dayKey) => ({
+    label: getTrendDayLabel(dayKey),
+    value: toFiniteNumber(buckets.get(dayKey)?.orders),
+  }));
+}
+
+function createSalesTrendSeries(
+  dayKeys: readonly string[],
+  getSales: (dayKey: string) => number,
+): DashboardChartPoint[] {
+  return dayKeys.map((dayKey) => ({
+    label: getTrendDayLabel(dayKey),
+    value: roundCurrency(toFiniteNumber(getSales(dayKey))),
+  }));
+}
+
+function createChartPanel(
+  title: string,
+  description: string,
+  data: DashboardChartPoint[],
+): DashboardChartPanel {
+  return { title, description, data };
+}
+
+async function getOrderTrendBuckets(
+  scope: { storeId?: ObjectId; customerId?: ObjectId },
+  window: TrendWindow,
+): Promise<Map<string, OrderTrendValues>> {
+  const match: Filter<Order> = {
+    createdAt: { $gte: window.start, $lt: window.endExclusive },
+  };
+
+  if (scope.storeId) {
+    match.storeId = scope.storeId;
+  }
+
+  if (scope.customerId) {
+    match.customerId = scope.customerId;
+  }
+
+  const buckets = await getOrdersCollection()
+    .aggregate<OrderTrendBucket>([
+      { $match: match },
+      {
+        $group: {
+          _id: {
+            $dateToString: {
+              format: "%Y-%m-%d",
+              date: "$createdAt",
+              timezone: "UTC",
+            },
+          },
+          orders: { $sum: 1 },
+          sales: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ["$paymentStatus", "PAID"] },
+                    { $ne: ["$orderStatus", "CANCELLED"] },
+                  ],
+                },
+                { $ifNull: ["$totalPayable", 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ])
+    .toArray();
+
+  const valuesByDay = new Map<string, OrderTrendValues>();
+  for (const bucket of buckets) {
+    if (typeof bucket._id !== "string") {
+      continue;
+    }
+
+    valuesByDay.set(bucket._id, {
+      orders: toFiniteNumber(bucket.orders),
+      sales: toFiniteNumber(bucket.sales),
+    });
+  }
+
+  return valuesByDay;
+}
+
+async function getTransactionSalesBuckets(
+  window: TrendWindow,
+): Promise<Map<string, number>> {
+  const buckets = await getTransactionsCollection()
+    .aggregate<TransactionSalesBucket>([
+      {
+        $match: {
+          paymentStatus: "PAID",
+          transactionTime: {
+            $gte: window.start,
+            $lt: window.endExclusive,
+          },
+        },
+      },
+      {
+        $group: {
+          _id: {
+            $dateToString: {
+              format: "%Y-%m-%d",
+              date: "$transactionTime",
+              timezone: "UTC",
+            },
+          },
+          sales: { $sum: { $ifNull: ["$amount", 0] } },
+        },
+      },
+    ])
+    .toArray();
+
+  const valuesByDay = new Map<string, number>();
+  for (const bucket of buckets) {
+    if (typeof bucket._id !== "string") {
+      continue;
+    }
+
+    valuesByDay.set(bucket._id, toFiniteNumber(bucket.sales));
+  }
+
+  return valuesByDay;
 }
 
 async function getProductStats(
@@ -416,7 +618,12 @@ async function getOrderStats(storeId: ObjectId): Promise<OrderOverviewStats> {
           totalSales: {
             $sum: {
               $cond: [
-                { $eq: ["$paymentStatus", "PAID"] },
+                {
+                  $and: [
+                    { $eq: ["$paymentStatus", "PAID"] },
+                    { $ne: ["$orderStatus", "CANCELLED"] },
+                  ],
+                },
                 { $ifNull: ["$totalPayable", 0] },
                 0,
               ],
@@ -444,16 +651,34 @@ export const getStoreManagerOverview: RequestHandler = async (
     assertNoQueryParameters(request.query);
     const storeManagerId = getAuthenticatedStoreManagerId(response);
     const store = await resolveAssignedStore(storeManagerId);
-    const [productStats, orderStats] = await Promise.all([
+    const trendWindow = createTrendWindow();
+    const [productStats, orderStats, orderTrendBuckets] = await Promise.all([
       getProductStats(store._id),
       getOrderStats(store._id),
+      getOrderTrendBuckets({ storeId: store._id }, trendWindow),
     ]);
+    const charts: DashboardChartPanel[] = [
+      createChartPanel(
+        "Order Trend",
+        "Daily order volume for your assigned store over the last 7 days.",
+        createOrderTrendSeries(trendWindow.dayKeys, orderTrendBuckets),
+      ),
+      createChartPanel(
+        "Sales Trend",
+        "Daily paid sales for your assigned store over the last 7 days.",
+        createSalesTrendSeries(
+          trendWindow.dayKeys,
+          (dayKey) => orderTrendBuckets.get(dayKey)?.sales ?? 0,
+        ),
+      ),
+    ];
 
     response.status(200).json({
       status: "success",
       data: {
         ...productStats,
         ...orderStats,
+        charts,
       },
     });
   } catch (error) {
@@ -469,10 +694,27 @@ export const getCustomerOverview: RequestHandler = async (
   try {
     assertNoQueryParameters(request.query);
     const customerId = getAuthenticatedCustomerId(response);
-    const [orderStats, recentOrders] = await Promise.all([
+    const trendWindow = createTrendWindow();
+    const [orderStats, recentOrders, orderTrendBuckets] = await Promise.all([
       getCustomerOrderStats(customerId),
       getRecentCustomerOrders(customerId),
+      getOrderTrendBuckets({ customerId }, trendWindow),
     ]);
+    const charts: DashboardChartPanel[] = [
+      createChartPanel(
+        "Order Activity",
+        "Your daily order activity over the last 7 days.",
+        createOrderTrendSeries(trendWindow.dayKeys, orderTrendBuckets),
+      ),
+      createChartPanel(
+        "Spending Overview",
+        "Your daily paid spending over the last 7 days.",
+        createSalesTrendSeries(
+          trendWindow.dayKeys,
+          (dayKey) => orderTrendBuckets.get(dayKey)?.sales ?? 0,
+        ),
+      ),
+    ];
 
     response.status(200).json({
       status: "success",
@@ -480,6 +722,7 @@ export const getCustomerOverview: RequestHandler = async (
         ...orderStats,
         recentOrdersCount: recentOrders.length,
         recentOrders,
+        charts,
       },
     });
   } catch (error) {
@@ -496,26 +739,53 @@ export const getAdminOverview: RequestHandler = async (
     assertNoQueryParameters(request.query);
     assertAuthenticatedAdmin(response);
 
+    const trendWindow = createTrendWindow();
     const [
       roleCounts,
       totalStores,
       totalProducts,
       orderStats,
       transactionStats,
+      orderTrendBuckets,
     ] = await Promise.all([
       getRoleCounts(),
       getStoresCollection().countDocuments(),
       getProductsCollection().countDocuments(),
       getAdminOrderStats(),
       getTransactionRevenueStats(),
+      getOrderTrendBuckets({}, trendWindow),
     ]);
 
     // Transactions are the payment ledger when present. Until payment
     // integration writes transaction records, fall back to successful orders.
-    const totalRevenue =
-      transactionStats.totalTransactions > 0
-        ? transactionStats.totalRevenue
-        : orderStats.paidOrderRevenue;
+    const usesTransactionLedger = transactionStats.totalTransactions > 0;
+    const totalRevenue = usesTransactionLedger
+      ? transactionStats.totalRevenue
+      : orderStats.paidOrderRevenue;
+    const transactionSalesBuckets = usesTransactionLedger
+      ? await getTransactionSalesBuckets(trendWindow)
+      : null;
+    const salesTrendData = transactionSalesBuckets
+      ? createSalesTrendSeries(
+          trendWindow.dayKeys,
+          (dayKey) => transactionSalesBuckets.get(dayKey) ?? 0,
+        )
+      : createSalesTrendSeries(
+          trendWindow.dayKeys,
+          (dayKey) => orderTrendBuckets.get(dayKey)?.sales ?? 0,
+        );
+    const charts: DashboardChartPanel[] = [
+      createChartPanel(
+        "Order Trend",
+        "Daily marketplace order volume over the last 7 days.",
+        createOrderTrendSeries(trendWindow.dayKeys, orderTrendBuckets),
+      ),
+      createChartPanel(
+        "Sales Trend",
+        "Daily paid marketplace sales over the last 7 days.",
+        salesTrendData,
+      ),
+    ];
 
     response.status(200).json({
       status: "success",
@@ -528,6 +798,7 @@ export const getAdminOverview: RequestHandler = async (
         pendingOrders: orderStats.pendingOrders,
         deliveredOrders: orderStats.deliveredOrders,
         totalRevenue: roundCurrency(totalRevenue),
+        charts,
       },
     });
   } catch (error) {

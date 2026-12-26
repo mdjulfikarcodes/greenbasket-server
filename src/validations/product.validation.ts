@@ -570,7 +570,7 @@ export function parseProductListQuery(query: unknown): ProductListQuery {
   const limit = parsePositiveIntegerQuery(
     readSingleQueryValue(query, "limit"),
     "limit",
-    10,
+    12,
     100,
   );
 

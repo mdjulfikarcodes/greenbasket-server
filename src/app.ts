@@ -84,3 +84,5 @@ const errorHandler: ErrorRequestHandler = (error, _request, response, _next) => 
 };
 
 app.use(errorHandler);
+
+export default app ;

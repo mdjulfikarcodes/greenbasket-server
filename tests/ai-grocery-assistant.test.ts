@@ -26,6 +26,11 @@ import {
   buildGroceryAssistantPrompt,
   type GroceryCatalogue,
 } from "../src/lib/grocery-assistant.js";
+import {
+  AI_ASSISTANT_MAX_ATTEMPTS,
+  AI_ASSISTANT_RETRY_DELAY_MS,
+  runWithBoundedRetry,
+} from "../src/lib/provider-retry.js";
 import { requireRoles } from "../src/middlewares/auth.middleware.js";
 import { HttpError } from "../src/utils/http-error.js";
 
@@ -109,12 +114,14 @@ interface ApiResult {
   status: number;
   body: any;
   text: string;
+  headers: Headers;
 }
 
 interface MockDependencyOptions {
   configured?: boolean;
   model?: string;
   catalogue?: GroceryCatalogue;
+  retrySleep?: (delayMs: number) => Promise<void>;
   generateContent?: (request: {
     model: string;
     systemInstruction: string;
@@ -172,7 +179,12 @@ async function postJson(
     parsedBody = null;
   }
 
-  return { status: response.status, body: parsedBody, text };
+  return {
+    status: response.status,
+    body: parsedBody,
+    text,
+    headers: response.headers,
+  };
 }
 
 function createTestApp(
@@ -238,6 +250,7 @@ function createMockDependencies(options: MockDependencyOptions = {}) {
   const dependencies: GroceryAssistantDependencies = {
     isConfigured: () => options.configured ?? true,
     getModel: () => options.model ?? TEST_MODEL,
+    retrySleep: options.retrySleep,
     fetchCatalogue: async (message) => {
       calls.fetchCatalogue.push(message);
       return options.catalogue ?? sampleCatalogue;
@@ -268,6 +281,60 @@ class MockProviderError extends Error {
     this.name = "ApiError";
     this.status = status;
   }
+}
+
+interface FailureLogEntry {
+  event: string;
+  requestId: string;
+  category: string;
+  httpStatus: number;
+  providerStatus: number | null;
+  providerErrorCode: string | null;
+  networkErrorCode?: string;
+  model: string | null;
+  reason: string;
+}
+
+function parseFailureLogs(logs: string[]): FailureLogEntry[] {
+  return logs
+    .filter((line) => line.startsWith("[ai] {"))
+    .map((line) => JSON.parse(line.slice("[ai] ".length)) as FailureLogEntry);
+}
+
+async function captureConsoleErrors<T>(
+  callback: () => Promise<T>,
+): Promise<{ result: T; logs: string[] }> {
+  const { result, errors } = await captureConsoleOutput(callback);
+  return { result, logs: errors };
+}
+
+async function captureConsoleOutput<T>(
+  callback: () => Promise<T>,
+): Promise<{ result: T; errors: string[]; warnings: string[] }> {
+  const originalConsoleError = console.error;
+  const originalConsoleWarn = console.warn;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map((arg) => String(arg)).join(" "));
+  };
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((arg) => String(arg)).join(" "));
+  };
+
+  try {
+    return { result: await callback(), errors, warnings };
+  } finally {
+    console.error = originalConsoleError;
+    console.warn = originalConsoleWarn;
+  }
+}
+
+function parseAiLogs<T>(logs: string[]): T[] {
+  return logs
+    .filter((line) => line.startsWith("[ai] {"))
+    .map((line) => JSON.parse(line.slice("[ai] ".length)) as T);
 }
 
 test("POST /api/ai/grocery-assistant requires authentication", async () => {
@@ -612,6 +679,7 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
     status: number;
     message: string;
     rawDetail: string;
+    attempts: number;
   }> = [
     {
       label: "missing runtime configuration",
@@ -621,6 +689,7 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
       status: 503,
       message: UNAVAILABLE_MESSAGE,
       rawDetail: "GEMINI_API_KEY",
+      attempts: 1,
     },
     {
       label: "provider 503",
@@ -628,6 +697,7 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
       status: 503,
       message: UNAVAILABLE_MESSAGE,
       rawDetail: "RAW_PROVIDER_503_DETAIL",
+      attempts: 2,
     },
     {
       label: "provider 429",
@@ -635,6 +705,7 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
       status: 429,
       message: BUSY_MESSAGE,
       rawDetail: "RAW_PROVIDER_429_DETAIL",
+      attempts: 1,
     },
     {
       label: "timeout",
@@ -644,6 +715,7 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
       status: 504,
       message: TIMEOUT_MESSAGE,
       rawDetail: "RAW_TIMEOUT_DETAIL",
+      attempts: 1,
     },
     {
       label: "other provider status",
@@ -651,6 +723,7 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
       status: 502,
       message: PROVIDER_ERROR_MESSAGE,
       rawDetail: "RAW_PROVIDER_500_DETAIL",
+      attempts: 1,
     },
     {
       label: "unknown provider error",
@@ -658,10 +731,14 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
       status: 502,
       message: PROVIDER_ERROR_MESSAGE,
       rawDetail: "RAW_UNKNOWN_PROVIDER_DETAIL",
+      attempts: 1,
     },
   ];
-  const queuedErrors = providerCases.map((item) => item.error);
+  const queuedErrors = providerCases.flatMap((item) =>
+    Array.from({ length: item.attempts }, () => item.error),
+  );
   const { dependencies, calls } = createMockDependencies({
+    retrySleep: async () => {},
     generateContent: async () => {
       const error = queuedErrors.shift();
       if (!error) {
@@ -690,6 +767,683 @@ test("maps provider quota, timeout, unavailability and unknown errors safely", a
   });
 
   assert.equal(calls.fetchCatalogue.length, providerCases.length);
-  assert.equal(calls.generateContent.length, providerCases.length);
+  assert.equal(
+    calls.generateContent.length,
+    providerCases.reduce((total, item) => total + item.attempts, 0),
+  );
   assert.equal(queuedErrors.length, 0);
+});
+
+test("logs safe provider diagnostics with category, HTTP status, provider code and correlation ID", async () => {
+  const rawProviderSentinel = "RAW_PROVIDER_SENTINEL_NEVER_LOG";
+  const userMessageSentinel = "PRIVATE_USER_MESSAGE_SENTINEL";
+  const fakeKeySentinel = "AIzaFAKE_KEY_SENTINEL_NEVER_LOG";
+
+  const networkError = Object.assign(new TypeError("fetch failed"), {
+    cause: { code: "ECONNREFUSED" },
+  });
+
+  const providerCases: Array<{
+    label: string;
+    error: Error | GeminiConfigurationError;
+    expectedAttempts: number;
+    expectedCategory: string;
+    expectedHttpStatus: number;
+    expectedProviderStatus: number | null;
+    expectedProviderCode: string | null;
+    expectedNetworkCode?: string;
+    expectedResponseMessage: string;
+  }> = [
+    {
+      label: "provider 503 high demand",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 503,
+            message: `This model is currently experiencing high demand ${rawProviderSentinel} ${fakeKeySentinel}`,
+            status: "UNAVAILABLE",
+          },
+        }),
+        503,
+      ),
+      expectedAttempts: 2,
+      expectedCategory: "provider_unavailable_error",
+      expectedHttpStatus: 503,
+      expectedProviderStatus: 503,
+      expectedProviderCode: "UNAVAILABLE",
+      expectedResponseMessage: UNAVAILABLE_MESSAGE,
+    },
+    {
+      label: "invalid API key",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: `API key not valid ${rawProviderSentinel} ${fakeKeySentinel}`,
+            status: "INVALID_ARGUMENT",
+            details: [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                reason: "API_KEY_INVALID",
+                domain: "googleapis.com",
+              },
+            ],
+          },
+        }),
+        400,
+      ),
+      expectedAttempts: 1,
+      expectedCategory: "provider_authentication_error",
+      expectedHttpStatus: 502,
+      expectedProviderStatus: 400,
+      expectedProviderCode: "API_KEY_INVALID",
+      expectedResponseMessage: PROVIDER_ERROR_MESSAGE,
+    },
+    {
+      label: "quota exhausted",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 429,
+            message: `Quota exceeded ${rawProviderSentinel}`,
+            status: "RESOURCE_EXHAUSTED",
+          },
+        }),
+        429,
+      ),
+      expectedAttempts: 1,
+      expectedCategory: "provider_quota_error",
+      expectedHttpStatus: 429,
+      expectedProviderStatus: 429,
+      expectedProviderCode: "RESOURCE_EXHAUSTED",
+      expectedResponseMessage: BUSY_MESSAGE,
+    },
+    {
+      label: "model not found",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 404,
+            message: `models/missing is not found ${rawProviderSentinel}`,
+            status: "NOT_FOUND",
+          },
+        }),
+        404,
+      ),
+      expectedAttempts: 1,
+      expectedCategory: "provider_model_error",
+      expectedHttpStatus: 502,
+      expectedProviderStatus: 404,
+      expectedProviderCode: "NOT_FOUND",
+      expectedResponseMessage: PROVIDER_ERROR_MESSAGE,
+    },
+    {
+      label: "network failure",
+      error: networkError,
+      expectedAttempts: 1,
+      expectedCategory: "network_error",
+      expectedHttpStatus: 502,
+      expectedProviderStatus: null,
+      expectedProviderCode: null,
+      expectedNetworkCode: "ECONNREFUSED",
+      expectedResponseMessage: PROVIDER_ERROR_MESSAGE,
+    },
+  ];
+
+  const queuedErrors = providerCases.flatMap((item) =>
+    Array.from({ length: item.expectedAttempts }, () => item.error),
+  );
+  const { dependencies } = createMockDependencies({
+    retrySleep: async () => {},
+    generateContent: async () => {
+      const error = queuedErrors.shift();
+      if (!error) {
+        throw new Error("No provider error queued.");
+      }
+      throw error;
+    },
+  });
+
+  const responseRequestIds: string[] = [];
+  const requestHeaders: Array<Record<string, string>> = [
+    { "x-request-id": "req-provider-503-0001" },
+    { "x-request-id": "invalid request id" },
+    {},
+    {},
+    {},
+  ];
+
+  const {
+    errors: logs,
+    warnings,
+  } = await captureConsoleOutput(async () => {
+    await withTestServer(createTestApp(dependencies), async (url) => {
+      for (const [index, item] of providerCases.entries()) {
+        const result = await postJson(
+          url,
+          { message: `${userMessageSentinel}: ${VALID_MESSAGE}` },
+          requestHeaders[index] ?? {},
+        );
+
+        assert.equal(result.status, item.expectedHttpStatus, item.label);
+        assert.equal(result.body.message, item.expectedResponseMessage, item.label);
+        assert.equal(result.text.includes(rawProviderSentinel), false, item.label);
+        assert.equal(result.text.includes(fakeKeySentinel), false, item.label);
+
+        const requestId = result.headers.get("x-request-id");
+        assert.ok(requestId, item.label);
+
+        if (index === 0) {
+          assert.equal(requestId, "req-provider-503-0001", item.label);
+        } else {
+          assert.match(requestId, /^[0-9a-f-]{36}$/i, item.label);
+          assert.notEqual(requestId, "invalid request id", item.label);
+        }
+
+        responseRequestIds.push(requestId);
+      }
+    });
+
+    return undefined;
+  });
+
+  const failureLogs = parseFailureLogs(logs);
+  assert.equal(failureLogs.length, providerCases.length, logs.join("\n"));
+
+  providerCases.forEach((item, index) => {
+    const entry = failureLogs[index];
+    assert.ok(entry, item.label);
+    assert.equal(entry.event, "ai_grocery_assistant_failure", item.label);
+    assert.equal(entry.category, item.expectedCategory, item.label);
+    assert.equal(entry.httpStatus, item.expectedHttpStatus, item.label);
+    assert.equal(entry.providerStatus, item.expectedProviderStatus, item.label);
+    assert.equal(entry.providerErrorCode, item.expectedProviderCode, item.label);
+    assert.equal(entry.model, TEST_MODEL, item.label);
+    assert.equal(entry.requestId, responseRequestIds[index], item.label);
+
+    if (item.expectedNetworkCode !== undefined) {
+      assert.equal(entry.networkErrorCode, item.expectedNetworkCode, item.label);
+    }
+  });
+
+  assert.notEqual(failureLogs[1]?.requestId, failureLogs[0]?.requestId);
+
+  for (const line of [...logs, ...warnings]) {
+    assert.equal(line.includes(rawProviderSentinel), false);
+    assert.equal(line.includes(userMessageSentinel), false);
+    assert.equal(line.includes(fakeKeySentinel), false);
+    assert.equal(line.includes("AIza"), false);
+  }
+});
+
+test("logs missing Gemini configuration with a safe diagnostic and correlation ID", async () => {
+  const { dependencies } = createMockDependencies({ configured: false });
+
+  const { logs } = await captureConsoleErrors(async () => {
+    await withTestServer(createTestApp(dependencies), async (url) => {
+      const result = await postJson(
+        url,
+        { message: VALID_MESSAGE },
+        { "x-request-id": "req-config-503-0001" },
+      );
+
+      assert.equal(result.status, 503);
+      assert.deepEqual(result.body, {
+        status: "error",
+        message: UNAVAILABLE_MESSAGE,
+      });
+      assert.equal(result.headers.get("x-request-id"), "req-config-503-0001");
+    });
+
+    return undefined;
+  });
+
+  const failureLogs = parseFailureLogs(logs);
+  assert.equal(failureLogs.length, 1, logs.join("\n"));
+
+  const entry = failureLogs[0];
+  assert.ok(entry);
+  assert.equal(entry.event, "ai_grocery_assistant_failure");
+  assert.equal(entry.requestId, "req-config-503-0001");
+  assert.equal(entry.category, "configuration_error");
+  assert.equal(entry.httpStatus, 503);
+  assert.equal(entry.providerStatus, null);
+  assert.equal(entry.providerErrorCode, null);
+  assert.equal(entry.model, null);
+});
+
+test("retries once after HTTP 503 and returns the successful second-attempt response", async () => {
+  let attempt = 0;
+  const sleeps: number[] = [];
+  const successfulOutput = JSON.stringify({
+    message: "Fresh milk is a useful staple for the week.",
+    needsClarification: false,
+    recommendedProductIds: [MILK_ID],
+  });
+  const { dependencies, calls } = createMockDependencies({
+    retrySleep: async (delayMs) => {
+      sleeps.push(delayMs);
+    },
+    generateContent: async () => {
+      attempt += 1;
+
+      if (attempt === 1) {
+        throw new MockProviderError("RAW_PROVIDER_503_DETAIL", 503);
+      }
+
+      return successfulOutput;
+    },
+  });
+
+  const { errors, warnings } = await captureConsoleOutput(async () => {
+    await withTestServer(createTestApp(dependencies), async (url) => {
+      const result = await postJson(
+        url,
+        { message: VALID_MESSAGE },
+        { "x-request-id": "req-retry-503-0001" },
+      );
+
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get("x-request-id"), "req-retry-503-0001");
+      assert.equal(result.body.status, "success");
+      assert.equal(
+        result.body.data.message,
+        "Fresh milk is a useful staple for the week.",
+      );
+      assert.equal(result.body.data.needsClarification, false);
+      assert.deepEqual(
+        result.body.data.recommendedProducts.map((product: any) => product.id),
+        [MILK_ID],
+      );
+      assert.deepEqual(
+        result.body.data.recommendedProducts[0],
+        sampleCatalogue.products[0],
+      );
+      assert.equal(result.text.includes("RAW_PROVIDER_503_DETAIL"), false);
+    });
+
+    return undefined;
+  });
+
+  assert.equal(calls.generateContent.length, 2);
+  assert.deepEqual(sleeps, [AI_ASSISTANT_RETRY_DELAY_MS]);
+  assert.equal(errors.length, 0, errors.join("\n"));
+
+  const retryLogs = parseAiLogs<Record<string, unknown>>(warnings);
+  assert.equal(retryLogs.length, 1, warnings.join("\n"));
+  const retryLog = retryLogs[0];
+  assert.ok(retryLog);
+  assert.equal(retryLog.event, "ai_grocery_assistant_retry");
+  assert.equal(retryLog.requestId, "req-retry-503-0001");
+  assert.equal(retryLog.model, TEST_MODEL);
+  assert.equal(retryLog.attempt, 2);
+  assert.equal(retryLog.previousAttempt, 1);
+  assert.equal(retryLog.category, "provider_unavailable_error");
+  assert.equal(retryLog.providerStatus, 503);
+  assert.equal(retryLog.delayMs, AI_ASSISTANT_RETRY_DELAY_MS);
+});
+
+test("retries once after Google RPC UNAVAILABLE and returns success", async () => {
+  let attempt = 0;
+  const sleeps: number[] = [];
+  const rpcUnavailable = Object.assign(
+    new Error(
+      JSON.stringify({
+        error: {
+          message: "RAW_RPC_UNAVAILABLE_DETAIL",
+          status: "UNAVAILABLE",
+        },
+      }),
+    ),
+    { name: "ApiError" },
+  );
+  const { dependencies, calls } = createMockDependencies({
+    retrySleep: async (delayMs) => {
+      sleeps.push(delayMs);
+    },
+    generateContent: async () => {
+      attempt += 1;
+
+      if (attempt === 1) {
+        throw rpcUnavailable;
+      }
+
+      return JSON.stringify({
+        message: "Whole wheat bread is a good staple.",
+        needsClarification: false,
+        recommendedProductIds: [BREAD_ID],
+      });
+    },
+  });
+
+  const { errors, warnings } = await captureConsoleOutput(async () => {
+    await withTestServer(createTestApp(dependencies), async (url) => {
+      const result = await postJson(
+        url,
+        { message: VALID_MESSAGE },
+        { "x-request-id": "req-retry-rpc-0001" },
+      );
+
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get("x-request-id"), "req-retry-rpc-0001");
+      assert.equal(result.body.status, "success");
+      assert.deepEqual(
+        result.body.data.recommendedProducts.map((product: any) => product.id),
+        [BREAD_ID],
+      );
+      assert.equal(result.text.includes("RAW_RPC_UNAVAILABLE_DETAIL"), false);
+    });
+
+    return undefined;
+  });
+
+  assert.equal(calls.generateContent.length, 2);
+  assert.deepEqual(sleeps, [AI_ASSISTANT_RETRY_DELAY_MS]);
+  assert.equal(errors.length, 0, errors.join("\n"));
+
+  const retryLogs = parseAiLogs<Record<string, unknown>>(warnings);
+  assert.equal(retryLogs.length, 1, warnings.join("\n"));
+  const retryLog = retryLogs[0];
+  assert.ok(retryLog);
+  assert.equal(retryLog.event, "ai_grocery_assistant_retry");
+  assert.equal(retryLog.requestId, "req-retry-rpc-0001");
+  assert.equal(retryLog.model, TEST_MODEL);
+  assert.equal(retryLog.attempt, 2);
+  assert.equal(retryLog.previousAttempt, 1);
+  assert.equal(retryLog.category, "provider_unavailable_error");
+  assert.equal(retryLog.providerStatus, null);
+  assert.equal(retryLog.providerErrorCode, "UNAVAILABLE");
+  assert.equal(retryLog.delayMs, AI_ASSISTANT_RETRY_DELAY_MS);
+});
+
+test("stops after exactly two attempts when provider 503 persists and preserves the error contract", async () => {
+  const sleeps: number[] = [];
+  const rawDetail = "RAW_PROVIDER_503_PERSISTENT";
+  const { dependencies, calls } = createMockDependencies({
+    retrySleep: async (delayMs) => {
+      sleeps.push(delayMs);
+    },
+    generateContent: async () => {
+      throw new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 503,
+            message: rawDetail,
+            status: "UNAVAILABLE",
+          },
+        }),
+        503,
+      );
+    },
+  });
+
+  const { errors, warnings } = await captureConsoleOutput(async () => {
+    await withTestServer(createTestApp(dependencies), async (url) => {
+      const result = await postJson(
+        url,
+        { message: VALID_MESSAGE },
+        { "x-request-id": "req-retry-fail-503" },
+      );
+
+      assert.equal(result.status, 503);
+      assert.deepEqual(result.body, {
+        status: "error",
+        message: UNAVAILABLE_MESSAGE,
+      });
+      assert.equal(result.headers.get("x-request-id"), "req-retry-fail-503");
+      assert.equal(result.text.includes(rawDetail), false);
+    });
+
+    return undefined;
+  });
+
+  assert.equal(calls.generateContent.length, 2);
+  assert.deepEqual(sleeps, [AI_ASSISTANT_RETRY_DELAY_MS]);
+
+  const retryLogs = parseAiLogs<Record<string, unknown>>(warnings);
+  assert.equal(retryLogs.length, 1, warnings.join("\n"));
+  const retryLog = retryLogs[0];
+  assert.ok(retryLog);
+  assert.equal(retryLog.event, "ai_grocery_assistant_retry");
+  assert.equal(retryLog.requestId, "req-retry-fail-503");
+  assert.equal(retryLog.model, TEST_MODEL);
+  assert.equal(retryLog.attempt, 2);
+  assert.equal(retryLog.previousAttempt, 1);
+  assert.equal(retryLog.maxAttempts, AI_ASSISTANT_MAX_ATTEMPTS);
+  assert.equal(retryLog.category, "provider_unavailable_error");
+  assert.equal(retryLog.providerStatus, 503);
+  assert.equal(retryLog.providerErrorCode, "UNAVAILABLE");
+  assert.equal(retryLog.delayMs, AI_ASSISTANT_RETRY_DELAY_MS);
+
+  const failureLogs = parseAiLogs<Record<string, unknown>>(errors);
+  assert.equal(failureLogs.length, 1, errors.join("\n"));
+  const failureLog = failureLogs[0];
+  assert.ok(failureLog);
+  assert.equal(failureLog.event, "ai_grocery_assistant_failure");
+  assert.equal(failureLog.requestId, "req-retry-fail-503");
+  assert.equal(failureLog.category, "provider_unavailable_error");
+  assert.equal(failureLog.httpStatus, 503);
+  assert.equal(failureLog.providerStatus, 503);
+  assert.equal(failureLog.providerErrorCode, "UNAVAILABLE");
+  assert.equal(failureLog.model, TEST_MODEL);
+
+  for (const line of [...errors, ...warnings]) {
+    assert.equal(line.includes(rawDetail), false);
+  }
+});
+
+test("bounded retry helper hard-caps attempts at two and waits 750 ms", async () => {
+  let attempts = 0;
+  const sleeps: number[] = [];
+
+  await assert.rejects(
+    runWithBoundedRetry(
+      async () => {
+        attempts += 1;
+        throw new Error("RETRYABLE_SENTINEL");
+      },
+      {
+        maxAttempts: 5,
+        shouldRetry: () => true,
+        sleep: async (delayMs) => {
+          sleeps.push(delayMs);
+        },
+      },
+    ),
+    /RETRYABLE_SENTINEL/,
+  );
+
+  assert.equal(AI_ASSISTANT_MAX_ATTEMPTS, 2);
+  assert.equal(AI_ASSISTANT_RETRY_DELAY_MS, 750);
+  assert.equal(attempts, 2);
+  assert.deepEqual(sleeps, [750]);
+});
+
+test("does not retry quota, authentication, request, model, timeout, network, server, unknown, or non-UNAVAILABLE RPC errors", async () => {
+  const rawSentinel = "RAW_NON_RETRY_SENTINEL";
+  const timeoutError = Object.assign(new Error(`${rawSentinel} timeout`), {
+    name: "TimeoutError",
+  });
+  const networkError = Object.assign(new TypeError("fetch failed"), {
+    cause: { code: "ECONNREFUSED" },
+  });
+  const rpcOverloaded = Object.assign(
+    new Error(
+      JSON.stringify({
+        error: {
+          message: `${rawSentinel} overloaded`,
+          status: "OVERLOADED",
+        },
+      }),
+    ),
+    { name: "ApiError" },
+  );
+
+  const rows: Array<{
+    label: string;
+    error: Error;
+    status: number;
+    message: string;
+    category: string;
+  }> = [
+    {
+      label: "HTTP 429 quota",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 429,
+            message: `${rawSentinel} quota`,
+            status: "RESOURCE_EXHAUSTED",
+          },
+        }),
+        429,
+      ),
+      status: 429,
+      message: BUSY_MESSAGE,
+      category: "provider_quota_error",
+    },
+    {
+      label: "invalid API key",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: `${rawSentinel} api key`,
+            status: "INVALID_ARGUMENT",
+            details: [{ reason: "API_KEY_INVALID" }],
+          },
+        }),
+        400,
+      ),
+      status: 502,
+      message: PROVIDER_ERROR_MESSAGE,
+      category: "provider_authentication_error",
+    },
+    {
+      label: "HTTP 400 request error",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: `${rawSentinel} bad request`,
+            status: "INVALID_ARGUMENT",
+          },
+        }),
+        400,
+      ),
+      status: 502,
+      message: PROVIDER_ERROR_MESSAGE,
+      category: "provider_invalid_request_error",
+    },
+    {
+      label: "HTTP 404 model error",
+      error: new MockProviderError(
+        JSON.stringify({
+          error: {
+            code: 404,
+            message: `${rawSentinel} missing model`,
+            status: "NOT_FOUND",
+          },
+        }),
+        404,
+      ),
+      status: 502,
+      message: PROVIDER_ERROR_MESSAGE,
+      category: "provider_model_error",
+    },
+    {
+      label: "timeout",
+      error: timeoutError,
+      status: 504,
+      message: TIMEOUT_MESSAGE,
+      category: "timeout_error",
+    },
+    {
+      label: "network error",
+      error: networkError,
+      status: 502,
+      message: PROVIDER_ERROR_MESSAGE,
+      category: "network_error",
+    },
+    {
+      label: "provider 500",
+      error: new MockProviderError(`${rawSentinel} server`, 500),
+      status: 502,
+      message: PROVIDER_ERROR_MESSAGE,
+      category: "provider_server_error",
+    },
+    {
+      label: "unknown error",
+      error: new Error(`${rawSentinel} unknown`),
+      status: 502,
+      message: PROVIDER_ERROR_MESSAGE,
+      category: "unknown_error",
+    },
+    {
+      label: "RPC OVERLOADED is not UNAVAILABLE",
+      error: rpcOverloaded,
+      status: 503,
+      message: UNAVAILABLE_MESSAGE,
+      category: "provider_unavailable_error",
+    },
+  ];
+
+  const queuedErrors = rows.map((row) => row.error);
+  const sleeps: number[] = [];
+  const { dependencies, calls } = createMockDependencies({
+    retrySleep: async (delayMs) => {
+      sleeps.push(delayMs);
+    },
+    generateContent: async () => {
+      const error = queuedErrors.shift();
+      if (!error) {
+        throw new Error("No provider error queued.");
+      }
+      throw error;
+    },
+  });
+
+  const { errors, warnings } = await captureConsoleOutput(async () => {
+    await withTestServer(createTestApp(dependencies), async (url) => {
+      for (const [index, row] of rows.entries()) {
+        const requestId = `req-no-retry-${index}`;
+        const result = await postJson(
+          url,
+          { message: VALID_MESSAGE },
+          { "x-request-id": requestId },
+        );
+
+        assert.equal(result.status, row.status, row.label);
+        assert.deepEqual(
+          result.body,
+          { status: "error", message: row.message },
+          row.label,
+        );
+        assert.equal(result.headers.get("x-request-id"), requestId, row.label);
+        assert.equal(result.text.includes(rawSentinel), false, row.label);
+      }
+    });
+
+    return undefined;
+  });
+
+  assert.equal(calls.generateContent.length, rows.length);
+  assert.deepEqual(sleeps, []);
+  assert.equal(warnings.length, 0, warnings.join("\n"));
+
+  const failureLogs = parseAiLogs<Record<string, unknown>>(errors);
+  assert.equal(failureLogs.length, rows.length, errors.join("\n"));
+
+  rows.forEach((row, index) => {
+    const log = failureLogs[index];
+    assert.ok(log, row.label);
+    assert.equal(log.event, "ai_grocery_assistant_failure", row.label);
+    assert.equal(log.requestId, `req-no-retry-${index}`, row.label);
+    assert.equal(log.model, TEST_MODEL, row.label);
+    assert.equal(log.category, row.category, row.label);
+  });
+
+  for (const line of [...errors, ...warnings]) {
+    assert.equal(line.includes(rawSentinel), false);
+  }
 });

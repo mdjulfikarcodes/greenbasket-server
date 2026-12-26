@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
+
 import {
   ThinkingLevel,
   type GenerateContentParameters,
 } from "@google/genai";
-import type { RequestHandler, Response } from "express";
+import type { Request, RequestHandler, Response } from "express";
 
 import { GeminiConfigurationError } from "../config/gemini.js";
 import {
@@ -23,8 +25,17 @@ import {
   resolveRecommendedProducts,
   type GroceryCatalogue,
 } from "../lib/grocery-assistant.js";
+import {
+  AI_ASSISTANT_MAX_ATTEMPTS,
+  runWithBoundedRetry,
+} from "../lib/provider-retry.js";
 import { mapMongoError } from "../utils/http-error.js";
 import { parseGroceryAssistantInput } from "../validations/ai-grocery-assistant.validation.js";
+
+export {
+  AI_ASSISTANT_MAX_ATTEMPTS,
+  AI_ASSISTANT_RETRY_DELAY_MS,
+} from "../lib/provider-retry.js";
 
 const ASSISTANT_UNAVAILABLE_MESSAGE =
   "The AI grocery assistant is temporarily unavailable. Please try again later.";
@@ -37,6 +48,29 @@ const ASSISTANT_INVALID_OUTPUT_MESSAGE =
 const ASSISTANT_PROVIDER_ERROR_MESSAGE =
   "The AI grocery assistant is currently unavailable. Please try again later.";
 
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{8,64}$/;
+const SAFE_ERROR_CODE_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const GOOGLE_RPC_STATUS_CODES = new Set([
+  "OK",
+  "CANCELLED",
+  "UNKNOWN",
+  "INVALID_ARGUMENT",
+  "DEADLINE_EXCEEDED",
+  "NOT_FOUND",
+  "ALREADY_EXISTS",
+  "PERMISSION_DENIED",
+  "RESOURCE_EXHAUSTED",
+  "FAILED_PRECONDITION",
+  "ABORTED",
+  "OUT_OF_RANGE",
+  "UNIMPLEMENTED",
+  "INTERNAL",
+  "UNAVAILABLE",
+  "DATA_LOSS",
+  "UNAUTHENTICATED",
+  "OVERLOADED",
+]);
+
 export interface GroceryAssistantDependencies {
   isConfigured: () => boolean;
   getModel: () => string;
@@ -46,21 +80,59 @@ export interface GroceryAssistantDependencies {
     systemInstruction: string;
     contents: string;
   }) => Promise<string>;
+  /** Test hook for the retry delay; defaults to a real 750 ms timer. */
+  retrySleep?: (delayMs: number) => Promise<void>;
 }
+
+type AssistantFailureCategory =
+  | "configuration_error"
+  | "provider_authentication_error"
+  | "provider_quota_error"
+  | "provider_model_error"
+  | "provider_invalid_request_error"
+  | "provider_unavailable_error"
+  | "provider_server_error"
+  | "timeout_error"
+  | "network_error"
+  | "invalid_model_output"
+  | "unknown_error";
 
 interface SafeAssistantError {
   status: number;
   message: string;
   logReason: string;
+  category: AssistantFailureCategory;
+  providerStatus?: number;
+  providerErrorCode?: string;
+  networkErrorCode?: string;
 }
 
-function getProviderStatus(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null || !("status" in error)) {
-    return undefined;
+interface AssistantRequestContext {
+  requestId: string;
+  model?: string;
+}
+
+interface ProviderErrorMetadata {
+  providerStatus?: number;
+  providerCode?: string;
+  providerReason?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveRequestId(request: Request): string {
+  const candidate = request.get("x-request-id")?.trim();
+
+  if (candidate !== undefined && REQUEST_ID_PATTERN.test(candidate)) {
+    return candidate;
   }
 
-  const rawStatus = (error as { status?: unknown }).status;
+  return randomUUID();
+}
 
+function normalizeHttpStatus(rawStatus: unknown): number | undefined {
   if (
     typeof rawStatus === "number" &&
     Number.isInteger(rawStatus) &&
@@ -77,13 +149,162 @@ function getProviderStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+function getProviderStatus(error: unknown): number | undefined {
+  if (!isRecord(error)) {
+    return undefined;
+  }
+
+  return normalizeHttpStatus(error.status);
+}
+
+function isSafeErrorCode(value: unknown): value is string {
+  return typeof value === "string" && SAFE_ERROR_CODE_PATTERN.test(value);
+}
+
+function normalizeRpcStatusCode(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
+  const normalized = value.trim().toUpperCase();
+  return GOOGLE_RPC_STATUS_CODES.has(normalized) ? normalized : undefined;
+}
+
+function parseStructuredError(
+  value: unknown,
+): Record<string, unknown> | undefined {
+  if (isRecord(value)) {
+    return value;
+  }
+
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
+  const text = value.trim();
+
+  if (!text.startsWith("{") || !text.endsWith("}")) {
+    return undefined;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isTimeoutError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null || !("name" in error)) {
+  if (!isRecord(error)) {
     return false;
   }
 
-  const name = (error as { name?: unknown }).name;
-  return name === "TimeoutError" || name === "AbortError";
+  return error.name === "TimeoutError" || error.name === "AbortError";
+}
+
+function extractProviderErrorMetadata(error: unknown): ProviderErrorMetadata {
+  const metadata: ProviderErrorMetadata = {
+    providerStatus: getProviderStatus(error),
+  };
+
+  if (!isRecord(error)) {
+    return metadata;
+  }
+
+  for (const rawPayload of [error.error, error.body, error.message]) {
+    const parsed = parseStructuredError(rawPayload);
+
+    if (!parsed) {
+      continue;
+    }
+
+    const inner = isRecord(parsed.error) ? parsed.error : parsed;
+    const nestedStatus =
+      normalizeHttpStatus(inner.code) ?? normalizeHttpStatus(inner.status);
+
+    if (nestedStatus !== undefined) {
+      metadata.providerStatus ??= nestedStatus;
+    }
+
+    if (metadata.providerCode === undefined && isSafeErrorCode(inner.status)) {
+      metadata.providerCode = inner.status;
+    }
+
+    if (metadata.providerReason === undefined && Array.isArray(inner.details)) {
+      for (const detail of inner.details) {
+        if (isRecord(detail) && isSafeErrorCode(detail.reason)) {
+          metadata.providerReason = detail.reason;
+          break;
+        }
+      }
+    }
+
+    if (
+      metadata.providerReason === undefined &&
+      Array.isArray(inner.errors)
+    ) {
+      for (const item of inner.errors) {
+        if (isRecord(item) && isSafeErrorCode(item.reason)) {
+          metadata.providerReason = item.reason;
+          break;
+        }
+      }
+    }
+
+    if (
+      metadata.providerCode !== undefined &&
+      metadata.providerReason !== undefined
+    ) {
+      break;
+    }
+  }
+
+  if (metadata.providerCode === undefined) {
+    metadata.providerCode =
+      normalizeRpcStatusCode(error.status) ??
+      normalizeRpcStatusCode(error.code);
+  }
+
+  if (
+    metadata.providerReason === undefined &&
+    isSafeErrorCode(error.reason)
+  ) {
+    metadata.providerReason = error.reason;
+  }
+
+  return metadata;
+}
+
+function getNetworkErrorCode(error: unknown): string | undefined {
+  if (!isRecord(error)) {
+    return undefined;
+  }
+
+  if (isRecord(error.cause) && isSafeErrorCode(error.cause.code)) {
+    return error.cause.code;
+  }
+
+  return isSafeErrorCode(error.code) ? error.code : undefined;
+}
+
+function isNetworkFailure(
+  error: unknown,
+  networkErrorCode: string | undefined,
+): boolean {
+  if (networkErrorCode !== undefined) {
+    return true;
+  }
+
+  if (!isRecord(error)) {
+    return false;
+  }
+
+  return (
+    error.name === "TypeError" &&
+    typeof error.message === "string" &&
+    /fetch failed/i.test(error.message)
+  );
 }
 
 function mapAssistantProviderError(error: unknown): SafeAssistantError {
@@ -92,26 +313,17 @@ function mapAssistantProviderError(error: unknown): SafeAssistantError {
       status: 503,
       message: ASSISTANT_UNAVAILABLE_MESSAGE,
       logReason: "missing Gemini configuration",
+      category: "configuration_error",
     };
   }
 
-  const providerStatus = getProviderStatus(error);
-
-  if (providerStatus === 503) {
-    return {
-      status: 503,
-      message: ASSISTANT_UNAVAILABLE_MESSAGE,
-      logReason: "provider status 503",
-    };
-  }
-
-  if (providerStatus === 429) {
-    return {
-      status: 429,
-      message: ASSISTANT_BUSY_MESSAGE,
-      logReason: "provider status 429",
-    };
-  }
+  const metadata = extractProviderErrorMetadata(error);
+  const providerStatus = metadata.providerStatus;
+  const providerSignal = `${metadata.providerReason ?? ""} ${metadata.providerCode ?? ""}`;
+  const providerDetails = {
+    providerStatus,
+    providerErrorCode: metadata.providerReason ?? metadata.providerCode,
+  };
 
   if (
     providerStatus === 408 ||
@@ -119,29 +331,206 @@ function mapAssistantProviderError(error: unknown): SafeAssistantError {
     isTimeoutError(error)
   ) {
     return {
+      ...providerDetails,
       status: 504,
       message: ASSISTANT_TIMEOUT_MESSAGE,
       logReason:
         providerStatus !== undefined
           ? `provider status ${providerStatus}`
           : "request timeout",
+      category: "timeout_error",
+    };
+  }
+
+  if (
+    providerStatus === 401 ||
+    providerStatus === 403 ||
+    /(?:API_KEY_INVALID|API_KEY_NOT_VALID|INVALID_API_KEY|PERMISSION_DENIED|UNAUTHENTICATED)/i.test(
+      providerSignal,
+    )
+  ) {
+    return {
+      ...providerDetails,
+      status: 502,
+      message: ASSISTANT_PROVIDER_ERROR_MESSAGE,
+      logReason: "provider authentication failed",
+      category: "provider_authentication_error",
+    };
+  }
+
+  if (
+    providerStatus === 429 ||
+    /(?:RESOURCE_EXHAUSTED|RATE_LIMIT|QUOTA)/i.test(providerSignal)
+  ) {
+    return {
+      ...providerDetails,
+      status: 429,
+      message: ASSISTANT_BUSY_MESSAGE,
+      logReason: "provider quota or rate limit",
+      category: "provider_quota_error",
+    };
+  }
+
+  if (
+    providerStatus === 404 ||
+    /(?:MODEL[^ ]*NOT_FOUND|MODEL_NOT_FOUND|NOT_FOUND)/i.test(providerSignal)
+  ) {
+    return {
+      ...providerDetails,
+      status: 502,
+      message: ASSISTANT_PROVIDER_ERROR_MESSAGE,
+      logReason: "provider model or resource not found",
+      category: "provider_model_error",
+    };
+  }
+
+  if (
+    providerStatus === 503 ||
+    /(?:UNAVAILABLE|OVERLOADED|SERVICE_UNAVAILABLE)/i.test(providerSignal)
+  ) {
+    return {
+      ...providerDetails,
+      status: 503,
+      message: ASSISTANT_UNAVAILABLE_MESSAGE,
+      logReason:
+        providerStatus !== undefined
+          ? `provider status ${providerStatus}`
+          : "provider unavailable",
+      category: "provider_unavailable_error",
+    };
+  }
+
+  if (
+    providerStatus === 400 ||
+    providerStatus === 422 ||
+    /(?:INVALID_ARGUMENT|FAILED_PRECONDITION|OUT_OF_RANGE)/i.test(
+      providerSignal,
+    )
+  ) {
+    return {
+      ...providerDetails,
+      status: 502,
+      message: ASSISTANT_PROVIDER_ERROR_MESSAGE,
+      logReason: "provider rejected the request",
+      category: "provider_invalid_request_error",
+    };
+  }
+
+  if (providerStatus !== undefined && providerStatus >= 500) {
+    return {
+      ...providerDetails,
+      status: 502,
+      message: ASSISTANT_PROVIDER_ERROR_MESSAGE,
+      logReason: `provider status ${providerStatus}`,
+      category: "provider_server_error",
+    };
+  }
+
+  const networkErrorCode = getNetworkErrorCode(error);
+
+  if (isNetworkFailure(error, networkErrorCode)) {
+    return {
+      ...providerDetails,
+      networkErrorCode,
+      status: 502,
+      message: ASSISTANT_PROVIDER_ERROR_MESSAGE,
+      logReason: "provider network failure",
+      category: "network_error",
     };
   }
 
   return {
+    ...providerDetails,
     status: 502,
     message: ASSISTANT_PROVIDER_ERROR_MESSAGE,
     logReason:
       providerStatus !== undefined
         ? `provider status ${providerStatus}`
         : "unknown provider error",
+    category: "unknown_error",
   };
 }
 
-function sendSafeError(response: Response, error: SafeAssistantError): void {
-  console.error(
-    `[ai] Grocery assistant request failed (${error.logReason}).`,
+/**
+ * Retries only confirmed transient provider capacity failures: HTTP 503 or
+ * Google RPC status UNAVAILABLE. All other errors (authentication, quota,
+ * model, request, timeout, network, configuration, and unknown errors) are
+ * never retried.
+ */
+function isRetryableProviderError(error: unknown): boolean {
+  if (
+    error instanceof GeminiConfigurationError ||
+    isTimeoutError(error) ||
+    isNetworkFailure(error, getNetworkErrorCode(error))
+  ) {
+    return false;
+  }
+
+  const metadata = extractProviderErrorMetadata(error);
+  const isConfirmedUnavailable =
+    metadata.providerStatus === 503 ||
+    metadata.providerCode === "UNAVAILABLE";
+
+  if (!isConfirmedUnavailable) {
+    return false;
+  }
+
+  return (
+    mapAssistantProviderError(error).category ===
+    "provider_unavailable_error"
   );
+}
+
+function logAssistantRetry(
+  context: AssistantRequestContext,
+  retry: { attempt: number; nextAttempt: number; delayMs: number },
+  error: SafeAssistantError,
+): void {
+  console.warn(
+    `[ai] ${JSON.stringify({
+      event: "ai_grocery_assistant_retry",
+      requestId: context.requestId,
+      model: context.model ?? null,
+      attempt: retry.nextAttempt,
+      previousAttempt: retry.attempt,
+      maxAttempts: AI_ASSISTANT_MAX_ATTEMPTS,
+      category: error.category,
+      providerStatus: error.providerStatus ?? null,
+      providerErrorCode: error.providerErrorCode ?? null,
+      delayMs: retry.delayMs,
+      reason: "retrying transient provider unavailability",
+    })}`,
+  );
+}
+
+function logAssistantFailure(
+  context: AssistantRequestContext,
+  error: SafeAssistantError,
+): void {
+  const entry: Record<string, unknown> = {
+    event: "ai_grocery_assistant_failure",
+    requestId: context.requestId,
+    category: error.category,
+    httpStatus: error.status,
+    providerStatus: error.providerStatus ?? null,
+    providerErrorCode: error.providerErrorCode ?? null,
+    model: context.model ?? null,
+  };
+
+  if (error.networkErrorCode !== undefined) {
+    entry.networkErrorCode = error.networkErrorCode;
+  }
+
+  entry.reason = error.logReason;
+  console.error(`[ai] ${JSON.stringify(entry)}`);
+}
+
+function sendSafeError(
+  response: Response,
+  error: SafeAssistantError,
+  context: AssistantRequestContext,
+): void {
+  logAssistantFailure(context, error);
   response.status(error.status).json({
     status: "error",
     message: error.message,
@@ -191,6 +580,8 @@ const defaultDependencies: GroceryAssistantDependencies = {
         model,
         systemInstruction,
         contents,
+        // A fresh timeout signal is created for every attempt, so retries
+        // never share or extend an earlier attempt's abort deadline.
         AbortSignal.timeout(AI_ASSISTANT_REQUEST_TIMEOUT_MS),
       ),
     );
@@ -203,6 +594,11 @@ export function createGroceryAssistantHandler(
   dependencies: GroceryAssistantDependencies = defaultDependencies,
 ): RequestHandler {
   return async (request, response, next) => {
+    const requestId = resolveRequestId(request);
+    const context: AssistantRequestContext = { requestId };
+
+    response.setHeader("X-Request-Id", requestId);
+
     let input;
 
     try {
@@ -213,6 +609,12 @@ export function createGroceryAssistantHandler(
     }
 
     if (!dependencies.isConfigured()) {
+      logAssistantFailure(context, {
+        status: 503,
+        message: ASSISTANT_UNAVAILABLE_MESSAGE,
+        logReason: "missing Gemini configuration",
+        category: "configuration_error",
+      });
       response.status(503).json({
         status: "error",
         message: ASSISTANT_UNAVAILABLE_MESSAGE,
@@ -233,14 +635,29 @@ export function createGroceryAssistantHandler(
 
     try {
       const model = dependencies.getModel();
+      context.model = model;
       const prompt = buildGroceryAssistantPrompt(input.message, catalogue);
-      rawOutput = await dependencies.generateContent({
-        model,
-        systemInstruction: prompt.systemInstruction,
-        contents: prompt.contents,
-      });
+      rawOutput = await runWithBoundedRetry(
+        () =>
+          dependencies.generateContent({
+            model,
+            systemInstruction: prompt.systemInstruction,
+            contents: prompt.contents,
+          }),
+        {
+          shouldRetry: isRetryableProviderError,
+          sleep: dependencies.retrySleep,
+          onRetry: ({ attempt, nextAttempt, delayMs, error }) => {
+            logAssistantRetry(
+              context,
+              { attempt, nextAttempt, delayMs },
+              mapAssistantProviderError(error),
+            );
+          },
+        },
+      );
     } catch (error) {
-      sendSafeError(response, mapAssistantProviderError(error));
+      sendSafeError(response, mapAssistantProviderError(error), context);
       return;
     }
 
@@ -249,18 +666,19 @@ export function createGroceryAssistantHandler(
     try {
       parsedOutput = parseGroceryAssistantOutput(rawOutput);
     } catch (error) {
-      if (error instanceof GroceryAssistantOutputError) {
-        console.error(
-          "[ai] Grocery assistant returned invalid structured output.",
-        );
-      } else {
-        console.error("[ai] Grocery assistant output could not be parsed.");
-      }
-
-      response.status(502).json({
-        status: "error",
-        message: ASSISTANT_INVALID_OUTPUT_MESSAGE,
-      });
+      sendSafeError(
+        response,
+        {
+          status: 502,
+          message: ASSISTANT_INVALID_OUTPUT_MESSAGE,
+          logReason:
+            error instanceof GroceryAssistantOutputError
+              ? "invalid structured output"
+              : "output parse failure",
+          category: "invalid_model_output",
+        },
+        context,
+      );
       return;
     }
 

@@ -2748,3 +2748,68 @@ Required dashboard environment variables (Project Settings -> Environment Variab
 - Modified: `tsconfig.json` - explicit `typeRoots` for Vercel's extended temporary tsconfig.
 - Added: `.vercelignore` - exclude local secrets and generated artifacts from Vercel CLI uploads.
 - Modified: `docs/PROJECT_DOCUMENTATION.md` - this section.
+
+## 29. AI Grocery Assistant Provider Failure Diagnosis
+
+### Summary
+
+- Customer-facing symptom: `The AI grocery assistant is temporarily unavailable. Please try again later.` is the controller's safe `503` mapping for provider unavailability (and missing configuration).
+- Live diagnostics against the configured provider (`gemma-4-26b-a4b-it`, `@google/genai` `3.12.0`, `GEMINI_API_KEY` present in gitignored `.env`, value never printed):
+  - Model metadata check succeeded: `models/gemma-4-26b-a4b-it` is available to the current API key and supports `generateContent` and `countTokens` (262144 input / 32768 output token limits). `gemma-4-31b-it` is also listed. The API key was accepted.
+  - The exact endpoint request shape (`systemInstruction`, Gemma 4 sampling `temperature: 1.0`, `topP: 0.95`, `topK: 64`, `thinkingConfig.thinkingLevel: MINIMAL`, `maxOutputTokens: 2048`, `20s` abort signal) produced valid JSON responses when provider capacity was available.
+  - The provider intermittently returned HTTP `503` with Google RPC status `UNAVAILABLE` and message `This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.` (typically in `0.4s-1.1s`). Subsequent calls with the same request shape succeeded.
+  - No invalid API key (`400`/`401`/`403`), quota (`429`), model-not-found (`404`), network, timeout, or output-parsing error was observed.
+- Confirmed root cause: upstream provider-side transient `503 UNAVAILABLE` capacity/high-demand response for `gemma-4-26b-a4b-it`, mapped to the existing safe customer message. It is not a configuration, authentication, quota, request-format, timeout, or catalogue-grounding defect.
+- No model was switched; bounded retry for confirmed transient `503` / RPC `UNAVAILABLE` failures was subsequently added in §30 without changing the model.
+
+### Diagnostic Logging Changes
+
+- `src/controllers/ai-grocery-assistant.controller.ts`:
+  - Provider failures now log one structured JSON line with `event`, `requestId`, `category`, `httpStatus`, `providerStatus`, `providerErrorCode`, `model`, and a fixed `reason`. Categories distinguish configuration, provider authentication, quota/rate limit, model/resource not found, rejected request, unavailable, server error, timeout, network failure, invalid model output, and unknown errors.
+  - Google RPC error metadata (`UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `API_KEY_INVALID`, etc.) is extracted from the SDK error payload only if it matches a safe code pattern; raw provider messages, request messages, catalogue data, model output, tokens, and API keys are never logged.
+  - Each request resolves a correlation ID from a valid `x-request-id` header (`8-64` characters: letters, digits, `.`, `_`, `-`) or generates a UUID, and returns it in the `X-Request-Id` response header. Logged `requestId` matches that header.
+  - Existing authentication, `NORMAL_USER` role restriction, catalogue grounding, response body contract, and HTTP status/message mapping are unchanged.
+- `tests/ai-grocery-assistant.test.ts`: added mocked tests for safe diagnostic fields, provider authentication/quota/model/network categories, correlation ID propagation/generation, configuration failure logging, and non-leakage of raw provider details, user messages, and API-key-shaped sentinels.
+
+### Required Environment Configuration
+
+- `GEMINI_API_KEY`: required to enable the assistant; present in the local gitignored `.env` and must also be configured in any deployment environment. Value was not printed, logged, or committed.
+- `GEMINI_MODEL`: optional; local `.env` sets `gemma-4-26b-a4b-it`. Leaving it unset/blank still falls back to `gemini-helium`.
+- No environment variable change is required for the confirmed failure; availability is controlled by the provider.
+
+### Verification and Live Status
+
+- `npm run test:ai-assistant`: `12/12` mocked tests passed (no live provider requests or database mutations in the test suite).
+- `npm run typecheck`: passed.
+- `npm run build`: passed.
+- `git diff --check`: passed.
+- Live controller-level check using the real `.env`, SDK client, and request builder with a stubbed catalogue: `3` requests produced `2` successful `200` responses with valid structured output and `1` provider `503` response. The `503` emitted `category: "provider_unavailable_error"`, `httpStatus: 503`, `providerStatus: 503`, `providerErrorCode: "UNAVAILABLE"`, and a matching `requestId`.
+- Live AI availability is therefore intermittent, not permanently down; the provider failure still occurs during demand spikes.
+- Authenticated end-to-end `POST /api/ai/grocery-assistant` verification through the running backend and database was not performed because no safe existing `NORMAL_USER` session was available; that final end-to-end check remains pending.
+- If persistent provider failures require switching models, obtain approval first. Available alternatives listed by the API include `gemma-4-31b-it` and the existing default `gemini-helium`; neither was switched to or live-verified in this diagnostic step.
+
+## 30. Bounded Retry for Transient AI Provider Failures (Step 12G)
+
+### Retry Policy Implemented
+
+- Added isolated helper `src/lib/provider-retry.ts` with a hard maximum of `2` total attempts (`1` original + exactly `1` retry) and a default `750 ms` delay before the retry. Even if a larger `maxAttempts` value is passed to the helper, it is capped at `2`; there is no unlimited retry loop.
+- Retries only confirmed transient provider capacity failures: HTTP `503` or Google RPC status `UNAVAILABLE`. Retry eligibility reuses the existing provider error classification and metadata extraction.
+- Never retries invalid API key/authentication errors, HTTP `400` request errors, HTTP `404` model errors, HTTP `429` quota/rate-limit errors, timeouts, network errors, invalid model output, provider `500`/other errors, unknown errors, or non-`UNAVAILABLE` RPC statuses such as `OVERLOADED`.
+- Each attempt calls the provider with its own fresh `AbortSignal.timeout(20_000)`; retries never reuse an earlier attempt's abort deadline.
+- The same request correlation ID (`requestId`) is preserved across both attempts, retry logging, the final failure log, and the `X-Request-Id` response header.
+- Provider request construction, model (`gemma-4-26b-a4b-it`), response contract, authentication, `NORMAL_USER` role restriction, catalogue grounding, and structured output validation are unchanged.
+
+### Safe Retry Logging
+
+- Each scheduled retry logs a structured warning with `event: "ai_grocery_assistant_retry"`, `requestId`, `model`, `attempt` (the retry attempt number), `previousAttempt`, `maxAttempts`, `category`, `providerStatus`, `providerErrorCode`, `delayMs`, and a fixed `reason`.
+- If both attempts fail, the last error is mapped and logged through the existing `ai_grocery_assistant_failure` diagnostic format and returned using the existing API error response contract.
+- Retry and final-failure logs never include API keys, tokens, user messages, catalogue data, raw model output, or raw provider messages.
+
+### Verification
+
+- `npm run test:ai-assistant`: `17/17` mocked tests passed.
+- Added tests cover: HTTP `503` then success; RPC `UNAVAILABLE` then success; two persistent `503`s; correlation ID consistency across retry/failure logs and response header; 750 ms delay; exactly two maximum attempts (`maxAttempts: 5` still capped at two); no retry for `429`, invalid API key, `400`, `404`, timeout, network, `500`, unknown, and RPC `OVERLOADED`; unchanged success/error response contracts and non-leakage of raw details.
+- `npm run typecheck`: passed.
+- `npm run build`: passed.
+- `git diff --check`: passed.
+- No live authenticated end-to-end `POST /api/ai/grocery-assistant` request was made for this step; the mocked suite makes no live provider calls or database mutations. Live end-to-end verification through the running backend and database remains pending because no safe existing `NORMAL_USER` session was available.

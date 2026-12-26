@@ -9,6 +9,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test --test-concurrency=1 tests/admin-transactions.test.ts tests/ai-grocery-assistant.test.ts tests/checkout-delivery.test.ts tests/customer-orders.test.ts tests/dashboard-analytics.test.ts tests/dashboard-overview.test.ts tests/order-stock.test.ts tests/payment-callbacks.test.ts tests/payment-init.test.ts tests/product-search.test.ts",
     "test:order-stock": "node --import tsx --test tests/order-stock.test.ts",
     "test:customer-orders": "node --import tsx --test tests/customer-orders.test.ts",
     "test:checkout": "node --import tsx --test tests/checkout-delivery.test.ts",
@@ -26,6 +27,7 @@
   "type": "module",
   "dependencies": {
     "@google/genai": "^3.12.0",
+    "@types/node": "^26.6.12",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
@@ -35,7 +37,6 @@
   "devDependencies": {
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
-    "@types/node": "^26.6.12",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }
