@@ -62,7 +62,7 @@ Use the exact variable names defined in the server's environment configuration. 
 npm run dev
 ```
 
-The local API runs on http://localhost:5000.
+The local API runs on https://greenbasket-server-steel.vercel.app/.
 
 ## Authentication and Authorization
 
